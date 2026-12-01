@@ -5,20 +5,37 @@
     encode_names/1,
     decode_names/2,
     build_names/2,
+    build_names/3,
     unpack_names/3,
     encode_versions/1,
     decode_versions/2,
     build_versions/2,
+    build_versions/3,
     unpack_versions/3,
     encode_package/1,
     decode_package/3,
     build_package/2,
+    build_package/3,
     unpack_package/4,
     encode_policy/1,
     decode_policy/3,
     build_policy/2,
+    build_policy/3,
     unpack_policy/4,
+    encode_signing_keys/1,
+    decode_signing_keys/1,
+    build_signing_keys/2,
+    unpack_signing_keys/2,
+    encode_intermediate_keys/1,
+    decode_intermediate_keys/1,
+    build_intermediate_keys/2,
+    unpack_intermediate_keys/2,
     sign_protobuf/2,
+    sign_protobuf/4,
+    sign_keys/3,
+    decode_and_verify_signatures/3,
+    decode_and_verify_signed_keys/3,
+    public_key_der/1,
     gunzip/2,
     decode_signed/1,
     decode_and_verify_signed/2,
@@ -29,6 +46,17 @@
 
 -type private_key() :: #'RSAPrivateKey'{} | binary().
 -type public_key() :: #'RSAPublicKey'{} | binary().
+-type signing_key() ::
+    #'ECPrivateKey'{}
+    | #{public_key := binary(), sign := fun((binary()) -> binary())}.
+-type key() :: #{
+    algorithm => 'KEY_ALGORITHM_UNSPECIFIED' | 'KEY_ALGORITHM_ECDSA_P256_SHA256' | integer(),
+    public_key := binary(),
+    status => 'KEY_STATUS_UNSPECIFIED' | 'KEY_ACTIVE' | 'KEY_RETIRING' | 'KEY_REVOKED' | integer(),
+    retires_at => integer()
+}.
+-type resource() :: names | versions | package | policy.
+-type key_list() :: intermediate_keys | signing_keys.
 
 %%====================================================================
 %% API functions
@@ -39,6 +67,15 @@
 build_names(Names, PrivateKey) ->
     Payload = encode_names(Names),
     zlib:gzip(sign_protobuf(Payload, PrivateKey)).
+
+%% @doc
+%% Builds names resource and signs it with the given signing keys.
+%%
+%% The RSA signature is added only when `PrivateKey' isn't `none'.
+-spec build_names(map(), private_key() | none, [signing_key()]) -> binary().
+build_names(Names, PrivateKey, SigningKeys) ->
+    Payload = encode_names(Names),
+    zlib:gzip(sign_protobuf(names, Payload, PrivateKey, SigningKeys)).
 
 %% @doc
 %% Unpacks names resource.
@@ -70,6 +107,15 @@ build_versions(Versions, PrivateKey) ->
     zlib:gzip(sign_protobuf(Payload, PrivateKey)).
 
 %% @doc
+%% Builds versions resource and signs it with the given signing keys.
+%%
+%% The RSA signature is added only when `PrivateKey' isn't `none'.
+-spec build_versions(map(), private_key() | none, [signing_key()]) -> binary().
+build_versions(Versions, PrivateKey, SigningKeys) ->
+    Payload = encode_versions(Versions),
+    zlib:gzip(sign_protobuf(versions, Payload, PrivateKey, SigningKeys)).
+
+%% @doc
 %% Unpacks versions resource.
 unpack_versions(Payload, Repository, PublicKey) ->
     case gunzip_and_verify(Payload, PublicKey) of
@@ -97,6 +143,15 @@ decode_versions(Payload, Repository) ->
 build_package(Package, PrivateKey) ->
     Payload = encode_package(Package),
     zlib:gzip(sign_protobuf(Payload, PrivateKey)).
+
+%% @doc
+%% Builds package resource and signs it with the given signing keys.
+%%
+%% The RSA signature is added only when `PrivateKey' isn't `none'.
+-spec build_package(map(), private_key() | none, [signing_key()]) -> binary().
+build_package(Package, PrivateKey, SigningKeys) ->
+    Payload = encode_package(Package),
+    zlib:gzip(sign_protobuf(package, Payload, PrivateKey, SigningKeys)).
 
 %% @doc
 %% Unpacks package resource.
@@ -128,6 +183,15 @@ build_policy(Policy, PrivateKey) ->
     zlib:gzip(sign_protobuf(Payload, PrivateKey)).
 
 %% @doc
+%% Builds policy resource and signs it with the given signing keys.
+%%
+%% The RSA signature is added only when `PrivateKey' isn't `none'.
+-spec build_policy(map(), private_key() | none, [signing_key()]) -> binary().
+build_policy(Policy, PrivateKey, SigningKeys) ->
+    Payload = encode_policy(Policy),
+    zlib:gzip(sign_protobuf(policy, Payload, PrivateKey, SigningKeys)).
+
+%% @doc
 %% Unpacks policy resource.
 unpack_policy(Payload, Repository, Name, PublicKey) ->
     case gunzip_and_verify(Payload, PublicKey) of
@@ -150,10 +214,75 @@ decode_policy(Payload, Repository, Name) ->
             {error, bad_repo_name}
     end.
 
+%% @doc
+%% Builds signing key list, signed by the given intermediate keys.
+-spec build_signing_keys(map(), [signing_key()]) -> binary().
+build_signing_keys(SigningKeys, IntermediateKeys) ->
+    Payload = encode_signing_keys(SigningKeys),
+    zlib:gzip(sign_keys(signing_keys, Payload, IntermediateKeys)).
+
+%% @doc
+%% Unpacks signing key list and verifies that it's signed by a usable key
+%% of the given intermediate key list.
+-spec unpack_signing_keys(binary(), map()) -> {ok, map()} | {error, term()}.
+unpack_signing_keys(Payload, #{intermediate_keys := IntermediateKeys}) ->
+    case gunzip_and_verify_keys(Payload, signing_keys, usable_keys(IntermediateKeys)) of
+        {ok, SigningKeys} -> {ok, decode_signing_keys(SigningKeys)};
+        Other -> Other
+    end.
+
+%% @private
+encode_signing_keys(SigningKeys) ->
+    hex_pb_signed:encode_msg(SigningKeys, 'SigningKeys').
+
+%% @private
+decode_signing_keys(Payload) ->
+    hex_pb_signed:decode_msg(Payload, 'SigningKeys').
+
+%% @doc
+%% Builds intermediate key list, signed by the given root keys.
+-spec build_intermediate_keys(map(), [signing_key()]) -> binary().
+build_intermediate_keys(IntermediateKeys, RootKeys) ->
+    Payload = encode_intermediate_keys(IntermediateKeys),
+    zlib:gzip(sign_keys(intermediate_keys, Payload, RootKeys)).
+
+%% @doc
+%% Unpacks intermediate key list and verifies that it's signed by one of
+%% the given root keys.
+%%
+%% The status of the root keys isn't checked.
+-spec unpack_intermediate_keys(binary(), [key()]) -> {ok, map()} | {error, term()}.
+unpack_intermediate_keys(Payload, RootKeys) ->
+    case gunzip_and_verify_keys(Payload, intermediate_keys, RootKeys) of
+        {ok, IntermediateKeys} -> {ok, decode_intermediate_keys(IntermediateKeys)};
+        Other -> Other
+    end.
+
+%% @private
+encode_intermediate_keys(IntermediateKeys) ->
+    hex_pb_signed:encode_msg(IntermediateKeys, 'IntermediateKeys').
+
+%% @private
+decode_intermediate_keys(Payload) ->
+    hex_pb_signed:decode_msg(Payload, 'IntermediateKeys').
+
 %% @private
 sign_protobuf(Payload, PrivateKey) ->
     Signature = sign(Payload, PrivateKey),
     hex_pb_signed:encode_msg(#{payload => Payload, signature => Signature}, 'Signed').
+
+%% @private
+-spec sign_protobuf(resource(), binary(), private_key() | none, [signing_key()]) -> binary().
+sign_protobuf(Resource, Payload, PrivateKey, SigningKeys) ->
+    Signatures = signatures(prefix(Resource), Payload, SigningKeys),
+    Signed = #{payload => Payload, signatures => Signatures},
+    hex_pb_signed:encode_msg(rsa_sign_protobuf(Signed, PrivateKey), 'Signed').
+
+%% @private
+-spec sign_keys(key_list(), binary(), [signing_key()]) -> binary().
+sign_keys(KeyList, Payload, Keys) ->
+    Signatures = signatures(prefix(KeyList), Payload, Keys),
+    hex_pb_signed:encode_msg(#{payload => Payload, signatures => Signatures}, 'SignedKeys').
 
 %% @private
 %% Decompresses a gzipped registry resource, stopping as soon as the output
@@ -183,6 +312,35 @@ decode_and_verify_signed(Signed, PublicKey) ->
         false -> {error, bad_signature};
         {error, Reason} -> {error, Reason}
     end.
+
+%% @doc
+%% Verifies that a registry resource is signed by a usable key of the given
+%% signing key list, with the prefix of `Resource'.
+-spec decode_and_verify_signatures(binary(), resource(), map()) ->
+    {ok, binary()} | {error, bad_signature}.
+decode_and_verify_signatures(Signed, Resource, #{signing_keys := SigningKeys}) ->
+    decode_and_verify('Signed', Signed, prefix(Resource), usable_keys(SigningKeys)).
+
+%% @doc
+%% Verifies that a key list is signed by one of the given keys, with the
+%% prefix of `KeyList'.
+%%
+%% The status of the given keys isn't checked.
+-spec decode_and_verify_signed_keys(binary(), key_list(), [key()]) ->
+    {ok, binary()} | {error, bad_signature}.
+decode_and_verify_signed_keys(SignedKeys, KeyList, Keys) ->
+    decode_and_verify('SignedKeys', SignedKeys, prefix(KeyList), Keys).
+
+%% @doc
+%% Returns the DER-encoded SubjectPublicKeyInfo of a signing key.
+-spec public_key_der(signing_key()) -> binary().
+public_key_der(#{public_key := PublicKey}) ->
+    PublicKey;
+public_key_der(#'ECPrivateKey'{parameters = {namedCurve, ?'secp256r1'} = Parameters} = Key) ->
+    Point = #'ECPoint'{point = Key#'ECPrivateKey'.publicKey},
+    {'SubjectPublicKeyInfo', Der, not_encrypted} =
+        public_key:pem_entry_encode('SubjectPublicKeyInfo', {Point, Parameters}),
+    Der.
 
 %% @private
 -spec sign(binary(), private_key()) -> binary().
@@ -234,6 +392,94 @@ gunzip_append([Output | Rest], Acc) ->
     gunzip_append(Rest, gunzip_append(Output, Acc));
 gunzip_append(Output, Acc) when is_binary(Output) ->
     <<Acc/binary, Output/binary>>.
+
+%% @private
+gunzip_and_verify_keys(Payload, KeyList, Keys) ->
+    MaxSize = maps:get(registry_max_uncompressed_size, hex_core:default_config()),
+    case gunzip(Payload, MaxSize) of
+        {ok, SignedKeys} -> decode_and_verify_signed_keys(SignedKeys, KeyList, Keys);
+        {error, _} = Error -> Error
+    end.
+
+%% @private
+prefix(names) -> <<"hex-registry-names\n">>;
+prefix(versions) -> <<"hex-registry-versions\n">>;
+prefix(package) -> <<"hex-registry-package\n">>;
+prefix(policy) -> <<"hex-registry-policy\n">>;
+prefix(intermediate_keys) -> <<"hex-registry-intermediate-keys\n">>;
+prefix(signing_keys) -> <<"hex-registry-signing-keys\n">>.
+
+%% @private
+rsa_sign_protobuf(Signed, none) ->
+    Signed;
+rsa_sign_protobuf(#{payload := Payload} = Signed, PrivateKey) ->
+    Signed#{signature => sign(Payload, PrivateKey)}.
+
+%% @private
+signatures(Prefix, Payload, Keys) ->
+    Message = <<Prefix/binary, Payload/binary>>,
+    [
+        #{key_id => crypto:hash(sha256, public_key_der(Key)), signature => ecdsa_sign(Message, Key)}
+     || Key <- Keys
+    ].
+
+%% @private
+ecdsa_sign(Message, #{sign := Sign}) ->
+    Sign(Message);
+ecdsa_sign(Message, #'ECPrivateKey'{parameters = {namedCurve, ?'secp256r1'}} = Key) ->
+    public_key:sign(Message, sha256, Key).
+
+%% @private
+%% A message that can't be decoded gets the same error as one without a
+%% valid signature
+decode_and_verify(MessageName, Binary, Prefix, Keys) ->
+    try hex_pb_signed:decode_msg(Binary, MessageName) of
+        #{payload := Payload, signatures := Signatures} when is_binary(Payload) ->
+            case signed_by(<<Prefix/binary, Payload/binary>>, Signatures, Keys) of
+                true -> {ok, Payload};
+                false -> {error, bad_signature}
+            end;
+        _ ->
+            {error, bad_signature}
+    catch
+        error:{gpb_error, _} -> {error, bad_signature}
+    end.
+
+%% @private
+usable_keys(Keys) ->
+    [Key || #{status := 'KEY_ACTIVE'} = Key <- Keys].
+
+%% @private
+signed_by(Message, Signatures, Keys) ->
+    lists:any(
+        fun(Key) ->
+            lists:any(fun(Signature) -> valid_signature(Message, Signature, Key) end, Signatures)
+        end,
+        Keys
+    ).
+
+%% @private
+valid_signature(
+    Message,
+    #{key_id := KeyId, signature := Signature},
+    #{algorithm := 'KEY_ALGORITHM_ECDSA_P256_SHA256', public_key := PublicKey}
+) when is_binary(KeyId), is_binary(Signature), is_binary(PublicKey) ->
+    KeyId =:= crypto:hash(sha256, PublicKey) andalso ecdsa_verify(Message, Signature, PublicKey);
+valid_signature(_Message, _Signature, _Key) ->
+    false.
+
+%% @private
+ecdsa_verify(Message, Signature, PublicKey) ->
+    try
+        case public_key:pem_entry_decode({'SubjectPublicKeyInfo', PublicKey, not_encrypted}) of
+            {#'ECPoint'{}, {namedCurve, ?'secp256r1'}} = ECPublicKey ->
+                public_key:verify(Message, sha256, Signature, ECPublicKey);
+            _ ->
+                false
+        end
+    catch
+        error:_ -> false
+    end.
 
 %% @private
 key(#'RSAPublicKey'{} = Key) ->

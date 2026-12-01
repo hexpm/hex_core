@@ -17,6 +17,12 @@ all() ->
         policy_test,
         policy_malformed_test,
         signed_test,
+        signatures_test,
+        signatures_prefix_test,
+        signatures_key_status_test,
+        key_lists_test,
+        sign_fun_test,
+        signed_bytes_test,
         gunzip_test,
         gunzip_empty_members_test,
         gunzip_one_byte_members_test,
@@ -246,6 +252,410 @@ signed_test(_Config) ->
 
     ok.
 
+signatures_test(_Config) ->
+    TestPublicKey = ct:get_config({ssl_certs, test_pub}),
+    TestPrivateKey = ct:get_config({ssl_certs, test_priv}),
+    KeyA = generate_key(),
+    KeyB = generate_key(),
+    Names = #{repository => <<"hexpm">>, packages => [#{name => <<"foo">>}]},
+
+    Payload = hex_registry:build_names(Names, none, [KeyA, KeyB]),
+    Signed = zlib:gunzip(Payload),
+    EncodedNames = hex_registry:encode_names(Names),
+    #{payload := EncodedNames, signatures := [_, _]} = Decoded = hex_registry:decode_signed(Signed),
+    ?assertNot(maps:is_key(signature, Decoded)),
+    ?assertEqual(
+        {ok, EncodedNames},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([KeyA, KeyB]))
+    ),
+    ?assertEqual(
+        {ok, EncodedNames},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([KeyA]))
+    ),
+    ?assertEqual(
+        {ok, EncodedNames},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([KeyB]))
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([generate_key()]))
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([]))
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(<<"garbage!">>, names, signing_keys([KeyA]))
+    ),
+
+    WithRSA = hex_registry:build_names(Names, TestPrivateKey, [KeyA]),
+    ?assertEqual({ok, Names}, hex_registry:unpack_names(WithRSA, <<"hexpm">>, TestPublicKey)),
+    ?assertEqual(
+        {ok, EncodedNames},
+        hex_registry:decode_and_verify_signatures(
+            zlib:gunzip(WithRSA), names, signing_keys([KeyA])
+        )
+    ),
+
+    Versions = #{repository => <<"hexpm">>, packages => []},
+    {ok, EncodedVersions} = hex_registry:decode_and_verify_signatures(
+        zlib:gunzip(hex_registry:build_versions(Versions, none, [KeyA])),
+        versions,
+        signing_keys([KeyA])
+    ),
+    ?assertEqual({ok, Versions}, hex_registry:decode_versions(EncodedVersions, <<"hexpm">>)),
+
+    Package = #{name => <<"foo">>, repository => <<"hexpm">>, releases => [], advisories => []},
+    {ok, EncodedPackage} = hex_registry:decode_and_verify_signatures(
+        zlib:gunzip(hex_registry:build_package(Package, none, [KeyA])),
+        package,
+        signing_keys([KeyA])
+    ),
+    ?assertEqual(
+        {ok, Package}, hex_registry:decode_package(EncodedPackage, <<"hexpm">>, <<"foo">>)
+    ),
+
+    Policy = #{repository => <<"myorg">>, name => <<"prod">>, visibility => 'VISIBILITY_PUBLIC'},
+    {ok, EncodedPolicy} = hex_registry:decode_and_verify_signatures(
+        zlib:gunzip(hex_registry:build_policy(Policy, none, [KeyA])),
+        policy,
+        signing_keys([KeyA])
+    ),
+    ?assertMatch(
+        {ok, #{name := <<"prod">>}},
+        hex_registry:decode_policy(EncodedPolicy, <<"myorg">>, <<"prod">>)
+    ),
+    ok.
+
+signatures_prefix_test(_Config) ->
+    Key = generate_key(),
+    SigningKeys = signing_keys([Key]),
+    Payload = hex_registry:encode_names(#{repository => <<"hexpm">>, packages => []}),
+    Signed = hex_registry:sign_protobuf(names, Payload, none, [Key]),
+    ?assertEqual(
+        {ok, Payload}, hex_registry:decode_and_verify_signatures(Signed, names, SigningKeys)
+    ),
+    [
+        ?assertEqual(
+            {error, bad_signature},
+            hex_registry:decode_and_verify_signatures(Signed, Resource, SigningKeys)
+        )
+     || Resource <- [versions, package, policy]
+    ],
+
+    [
+        begin
+            SignedKeys = hex_registry:sign_keys(KeyList, Payload, [Key]),
+            #{signatures := Signatures} = hex_pb_signed:decode_msg(SignedKeys, 'SignedKeys'),
+            OtherTier = hex_pb_signed:encode_msg(
+                #{payload => Payload, signatures => Signatures}, 'Signed'
+            ),
+            ?assertEqual(
+                {error, bad_signature},
+                hex_registry:decode_and_verify_signatures(OtherTier, names, SigningKeys)
+            )
+        end
+     || KeyList <- [intermediate_keys, signing_keys]
+    ],
+
+    [ListKey] = active_keys([Key]),
+    SigningList = zlib:gunzip(hex_registry:build_signing_keys(SigningKeys, [Key])),
+    ?assertMatch(
+        {ok, _}, hex_registry:decode_and_verify_signed_keys(SigningList, signing_keys, [ListKey])
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signed_keys(SigningList, intermediate_keys, [ListKey])
+    ),
+    IntermediateList = zlib:gunzip(
+        hex_registry:build_intermediate_keys(intermediate_keys([Key]), [Key])
+    ),
+    ?assertMatch(
+        {ok, _},
+        hex_registry:decode_and_verify_signed_keys(IntermediateList, intermediate_keys, [ListKey])
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signed_keys(IntermediateList, signing_keys, [ListKey])
+    ),
+    ok.
+
+signatures_key_status_test(_Config) ->
+    Key = generate_key(),
+    OtherKey = generate_key(),
+    Payload = hex_registry:encode_names(#{repository => <<"hexpm">>, packages => []}),
+    Signed = hex_registry:sign_protobuf(names, Payload, none, [Key]),
+    PublicKey = hex_registry:public_key_der(Key),
+    Verify = fun(ListKeys) ->
+        hex_registry:decode_and_verify_signatures(
+            Signed, names, #{version => 1, expires_at => 0, signing_keys => ListKeys}
+        )
+    end,
+    Active = #{
+        algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+        public_key => PublicKey,
+        status => 'KEY_ACTIVE'
+    },
+    ?assertEqual({ok, Payload}, Verify([Active])),
+
+    ?assertEqual({error, bad_signature}, Verify([maps:remove(algorithm, Active)])),
+    ?assertEqual(
+        {error, bad_signature}, Verify([Active#{algorithm := 'KEY_ALGORITHM_UNSPECIFIED'}])
+    ),
+    ?assertEqual({error, bad_signature}, Verify([Active#{algorithm := 2}])),
+    ?assertEqual({ok, Payload}, Verify([Active#{algorithm := 2}, Active])),
+
+    ?assertEqual({error, bad_signature}, Verify([maps:remove(status, Active)])),
+    ?assertEqual({error, bad_signature}, Verify([Active#{status := 'KEY_STATUS_UNSPECIFIED'}])),
+    ?assertEqual({error, bad_signature}, Verify([Active#{status := 'KEY_REVOKED'}])),
+    ?assertEqual({error, bad_signature}, Verify([Active#{status := 'KEY_RETIRING'}])),
+    ?assertEqual({error, bad_signature}, Verify([Active#{status := 4}])),
+
+    ListBytes = hex_registry:encode_signing_keys(#{
+        version => 1,
+        expires_at => 0,
+        signing_keys => [
+            #{public_key => PublicKey, status => 'KEY_ACTIVE'},
+            #{algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256', public_key => PublicKey}
+        ]
+    }),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(
+            Signed, names, hex_registry:decode_signing_keys(ListBytes)
+        )
+    ),
+
+    %% Field 1 = 2 and field 3 = 4 are values that the enums don't define
+    UnknownKey = hex_pb_signed:decode_msg(
+        <<8, 2, 18, (byte_size(PublicKey)), PublicKey/binary, 24, 4>>, 'Key'
+    ),
+    ?assertEqual(#{algorithm => 2, public_key => PublicKey, status => 4}, UnknownKey),
+    ?assertEqual({error, bad_signature}, Verify([UnknownKey])),
+    ?assertEqual({error, bad_signature}, Verify([UnknownKey#{status := 'KEY_ACTIVE'}])),
+    ?assertEqual(
+        {error, bad_signature},
+        Verify([UnknownKey#{algorithm := 'KEY_ALGORITHM_ECDSA_P256_SHA256'}])
+    ),
+
+    #{signatures := [Signature]} = hex_registry:decode_signed(Signed),
+    #{signatures := [OtherSignature]} = hex_registry:decode_signed(
+        hex_registry:sign_protobuf(names, Payload, none, [OtherKey])
+    ),
+    Invalid = [
+        Signature#{key_id := <<"bad">>},
+        Signature#{signature := <<"bad">>},
+        OtherSignature#{key_id := maps:get(key_id, Signature)},
+        Signature#{signature := maps:get(signature, OtherSignature)}
+    ],
+    [
+        ?assertEqual(
+            {error, bad_signature},
+            hex_registry:decode_and_verify_signatures(
+                hex_pb_signed:encode_msg(
+                    #{payload => Payload, signatures => [InvalidSignature]}, 'Signed'
+                ),
+                names,
+                signing_keys([Key])
+            )
+        )
+     || InvalidSignature <- Invalid
+    ],
+    WithInvalid = hex_pb_signed:encode_msg(
+        #{payload => Payload, signatures => Invalid ++ [Signature]}, 'Signed'
+    ),
+    ?assertEqual(
+        {ok, Payload},
+        hex_registry:decode_and_verify_signatures(WithInvalid, names, signing_keys([Key]))
+    ),
+
+    [RSAPublicKey] = public_key:pem_decode(ct:get_config({ssl_certs, test_pub})),
+    RSAKeyId = crypto:hash(sha256, element(2, RSAPublicKey)),
+    ?assertEqual(
+        {error, bad_signature},
+        Verify([Active#{public_key := element(2, RSAPublicKey)}])
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(
+            hex_pb_signed:encode_msg(
+                #{
+                    payload => Payload,
+                    signatures => [Signature#{key_id := RSAKeyId}]
+                },
+                'Signed'
+            ),
+            names,
+            #{signing_keys => [Active#{public_key := element(2, RSAPublicKey)}]}
+        )
+    ),
+    ok.
+
+key_lists_test(_Config) ->
+    Root = generate_key(),
+    OtherRoot = generate_key(),
+    Intermediate = generate_key(),
+    OtherIntermediate = generate_key(),
+    Signing = generate_key(),
+    [RootKey] = active_keys([Root]),
+    [OtherRootKey] = active_keys([OtherRoot]),
+
+    IntermediateList = (intermediate_keys([Intermediate]))#{root_keys => [RootKey]},
+    IntermediateFile = hex_registry:build_intermediate_keys(IntermediateList, [Root]),
+    ?assertEqual(
+        {ok, IntermediateList}, hex_registry:unpack_intermediate_keys(IntermediateFile, [RootKey])
+    ),
+    ?assertEqual(
+        {ok, IntermediateList},
+        hex_registry:unpack_intermediate_keys(IntermediateFile, [OtherRootKey, RootKey])
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_intermediate_keys(IntermediateFile, [OtherRootKey])
+    ),
+    ?assertEqual(
+        {error, bad_signature}, hex_registry:unpack_intermediate_keys(IntermediateFile, [])
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_intermediate_keys(zlib:gzip(<<"garbage!">>), [RootKey])
+    ),
+
+    SigningList = signing_keys([Signing]),
+    SigningFile = hex_registry:build_signing_keys(SigningList, [Intermediate]),
+    ?assertEqual(
+        {ok, SigningList}, hex_registry:unpack_signing_keys(SigningFile, IntermediateList)
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_signing_keys(
+            hex_registry:build_signing_keys(SigningList, [OtherIntermediate]), IntermediateList
+        )
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_signing_keys(
+            hex_registry:build_signing_keys(SigningList, [Root]), IntermediateList
+        )
+    ),
+    [RevokedIntermediate] = active_keys([Intermediate]),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_signing_keys(
+            SigningFile,
+            IntermediateList#{
+                intermediate_keys := [RevokedIntermediate#{status := 'KEY_REVOKED'}]
+            }
+        )
+    ),
+    ?assertEqual(
+        {ok, SigningList},
+        hex_registry:unpack_signing_keys(
+            hex_registry:build_signing_keys(SigningList, [OtherIntermediate, Intermediate]),
+            IntermediateList
+        )
+    ),
+
+    Names = #{repository => <<"hexpm">>, packages => []},
+    {ok, Verified} = hex_registry:decode_and_verify_signatures(
+        zlib:gunzip(hex_registry:build_names(Names, none, [Signing])), names, SigningList
+    ),
+    ?assertEqual({ok, Names}, hex_registry:decode_names(Verified, <<"hexpm">>)),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(
+            zlib:gunzip(hex_registry:build_names(Names, none, [Intermediate])), names, SigningList
+        )
+    ),
+    ok.
+
+sign_fun_test(_Config) ->
+    PrivateKey = generate_key(),
+    PublicKey = hex_registry:public_key_der(PrivateKey),
+    Self = self(),
+    FunKey = #{
+        public_key => PublicKey,
+        sign => fun(Message) ->
+            Self ! {signed, Message},
+            public_key:sign(Message, sha256, PrivateKey)
+        end
+    },
+    ?assertEqual(PublicKey, hex_registry:public_key_der(FunKey)),
+    SigningKeys = signing_keys([PrivateKey]),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    Payload = hex_registry:encode_names(Names),
+
+    FromFun = zlib:gunzip(hex_registry:build_names(Names, none, [FunKey])),
+    FromPrivateKey = zlib:gunzip(hex_registry:build_names(Names, none, [PrivateKey])),
+    Expected = <<"hex-registry-names\n", Payload/binary>>,
+    receive
+        {signed, Message} -> ?assertEqual(Expected, Message)
+    after 0 -> error(not_signed)
+    end,
+
+    #{signatures := [#{key_id := KeyId}]} = hex_registry:decode_signed(FromFun),
+    #{signatures := [#{key_id := KeyId}]} = hex_registry:decode_signed(FromPrivateKey),
+    ?assertEqual(crypto:hash(sha256, PublicKey), KeyId),
+    ?assertEqual(
+        {ok, Payload}, hex_registry:decode_and_verify_signatures(FromFun, names, SigningKeys)
+    ),
+    ?assertEqual(
+        {ok, Payload},
+        hex_registry:decode_and_verify_signatures(FromPrivateKey, names, SigningKeys)
+    ),
+
+    SigningList = signing_keys([generate_key()]),
+    IntermediateList = intermediate_keys([PrivateKey]),
+    ?assertEqual(
+        {ok, SigningList},
+        hex_registry:unpack_signing_keys(
+            hex_registry:build_signing_keys(SigningList, [FunKey]), IntermediateList
+        )
+    ),
+    ok.
+
+signed_bytes_test(_Config) ->
+    PrivateKey = generate_key(),
+    Self = self(),
+    Key = #{
+        public_key => hex_registry:public_key_der(PrivateKey),
+        sign => fun(Message) ->
+            Self ! {signed, Message},
+            public_key:sign(Message, sha256, PrivateKey)
+        end
+    },
+    Signed = fun(Sign) ->
+        Sign(),
+        receive
+            {signed, Message} -> Message
+        after 0 -> error(not_signed)
+        end
+    end,
+    [
+        ?assertEqual(
+            <<Prefix/binary, "payload">>,
+            Signed(fun() -> hex_registry:sign_protobuf(Resource, <<"payload">>, none, [Key]) end)
+        )
+     || {Resource, Prefix} <- [
+            {names, <<"hex-registry-names\n">>},
+            {versions, <<"hex-registry-versions\n">>},
+            {package, <<"hex-registry-package\n">>},
+            {policy, <<"hex-registry-policy\n">>}
+        ]
+    ],
+    [
+        ?assertEqual(
+            <<Prefix/binary, "payload">>,
+            Signed(fun() -> hex_registry:sign_keys(KeyList, <<"payload">>, [Key]) end)
+        )
+     || {KeyList, Prefix} <- [
+            {intermediate_keys, <<"hex-registry-intermediate-keys\n">>},
+            {signing_keys, <<"hex-registry-signing-keys\n">>}
+        ]
+    ],
+    ok.
+
 gunzip_test(_Config) ->
     Data = binary:copy(<<0>>, 100000),
     Compressed = zlib:gzip(Data),
@@ -300,3 +710,31 @@ unpack_too_big_test(_Config) ->
         hex_registry:unpack_names(Payload, <<"hexpm">>, TestPublicKey)
     ),
     ok.
+
+%%====================================================================
+%% Helpers
+%%====================================================================
+
+generate_key() ->
+    public_key:generate_key({namedCurve, secp256r1}).
+
+active_keys(PrivateKeys) ->
+    [
+        #{
+            algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+            public_key => hex_registry:public_key_der(PrivateKey),
+            status => 'KEY_ACTIVE'
+        }
+     || PrivateKey <- PrivateKeys
+    ].
+
+signing_keys(PrivateKeys) ->
+    #{version => 1, expires_at => 2000000000, signing_keys => active_keys(PrivateKeys)}.
+
+intermediate_keys(PrivateKeys) ->
+    #{
+        version => 1,
+        expires_at => 2000000000,
+        intermediate_keys => active_keys(PrivateKeys),
+        root_keys => []
+    }.
