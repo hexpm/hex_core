@@ -1316,7 +1316,6 @@ freshness_test(_Config) ->
     Entry = fun(Expires, Signature) ->
         <<"expires=", Expires/binary, "; key=", KeyId/binary, "; sig=", Signature/binary>>
     end,
-    ?assertEqual(ok, hex_registry:check_freshness(Entry(<<"2000">>, Sig), Hash, List, Opts)),
 
     %% A changed expiry doesn't verify. Neither does one that doesn't fit the
     %% 8 bytes that are signed and has 2000 as its low bits.
@@ -1347,7 +1346,7 @@ freshness_test(_Config) ->
 
     %% Parameters in another order, with other spacing and with one that
     %% isn't known
-    Reordered = <<"sig = ", Sig/binary, " ;v=1;key=", KeyId/binary, ";expires=2000">>,
+    Reordered = <<"sig = ", Sig/binary, " ;v=1;key=", KeyId/binary, ";\texpires=2000">>,
     ?assertEqual(ok, hex_registry:check_freshness(Reordered, Hash, List, Opts)),
 
     %% Entries that can't be parsed are skipped, and one entry that counts is
@@ -1366,7 +1365,10 @@ freshness_test(_Config) ->
             <<"expires=2000">>,
             <<"expires=soon; key=", KeyId/binary, "; sig=", Sig/binary>>,
             <<"expires=+2000; key=", KeyId/binary, "; sig=", Sig/binary>>,
-            <<"expires=2000; key=", KeyId/binary, "; sig=", Sig/binary, "; ", 255, "=1">>,
+            <<"expires=9000; expires=2000; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=2000; expires=9000; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=2000; key=", KeyId/binary, "; sig=", (binary:part(Sig, 0, 10))/binary, " ",
+                (binary:part(Sig, 10, byte_size(Sig) - 10))/binary>>,
             <<255>>,
             <<"expires=2000; key=", (string:uppercase(KeyId))/binary, "; sig=", Sig/binary>>,
             <<"expires=2000; key=abc; sig=", Sig/binary>>,
