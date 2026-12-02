@@ -28,6 +28,8 @@ all() ->
         update_key_lists_revoked_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
+        freshness_test,
+        freshness_vector_test,
         sign_fun_test,
         sign_fun_bad_signature_test,
         signed_bytes_test,
@@ -1237,6 +1239,198 @@ unpack_key_lists_test(_Config) ->
     ),
     ok.
 
+freshness_test(_Config) ->
+    Key = generate_key(),
+    OtherKey = generate_key(),
+    [FreshnessKey] = active_keys([Key]),
+    List = (signing_keys([generate_key()]))#{freshness_keys => [FreshnessKey]},
+    Hash = crypto:hash(sha256, <<"payload">>),
+    Header = hex_registry:build_freshness(Hash, 2000, [Key]),
+    Opts = #{now => 1000},
+
+    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, Opts)),
+    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, #{now => 1999})),
+    ?assertEqual(
+        {error, {freshness_expired, 2000}},
+        hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
+    ),
+
+    %% A signing key list without freshness keys turns the check off
+    NoKeys = signing_keys([generate_key()]),
+    ?assertEqual(ok, hex_registry:check_freshness(undefined, Hash, NoKeys, Opts)),
+    ?assertEqual(ok, hex_registry:check_freshness(<<"garbage">>, Hash, NoKeys, Opts)),
+
+    %% A missing header and one that can't be decoded
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(undefined, Hash, List, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(<<"garbage">>, Hash, List, Opts)
+    ),
+
+    %% Another payload, also when the header is expired
+    OtherHash = crypto:hash(sha256, <<"other payload">>),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(Header, OtherHash, List, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(Header, OtherHash, List, #{now => 3000})
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(Header, undefined, List, Opts)
+    ),
+
+    %% A key that the list doesn't name, a revoked key and a signing key
+    ByOther = hex_registry:build_freshness(Hash, 2000, [OtherKey]),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(ByOther, Hash, List, Opts)
+    ),
+    Revoked = List#{freshness_keys := [FreshnessKey#{status := 'KEY_REVOKED'}]},
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(Header, Hash, Revoked, Opts)
+    ),
+    BySigningKey = (signing_keys([Key]))#{freshness_keys => active_keys([OtherKey])},
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(Header, Hash, BySigningKey, Opts)
+    ),
+    ?assertEqual(
+        ok,
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 2000, [OtherKey, Key]), Hash, List, Opts
+        )
+    ),
+
+    %% The value is expires, key and sig, and the key is the hash of the
+    %% public key
+    [<<"expires=2000">>, <<"key=", KeyId:64/binary>>, <<"sig=", Sig/binary>>] =
+        binary:split(Header, <<"; ">>, [global]),
+    ?assertEqual(
+        string:lowercase(
+            binary:encode_hex(crypto:hash(sha256, maps:get(public_key, FreshnessKey)))
+        ),
+        KeyId
+    ),
+    Entry = fun(Expires, Signature) ->
+        <<"expires=", Expires/binary, "; key=", KeyId/binary, "; sig=", Signature/binary>>
+    end,
+
+    %% A changed expiry doesn't verify. Neither does one that doesn't fit the
+    %% 8 bytes that are signed and has 2000 as its low bits.
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(Entry(<<"9000">>, Sig), Hash, List, Opts)
+    ),
+    TooBig = integer_to_binary((1 bsl 64) + 2000),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(Entry(TooBig, Sig), Hash, List, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(Entry(<<"-1">>, Sig), Hash, List, Opts)
+    ),
+
+    %% A signature with the prefix of a registry resource
+    #{signatures := [#{signature := NamesSignature}]} = hex_pb_signed:decode_msg(
+        hex_registry:sign_protobuf(names, <<2000:64, Hash/binary>>, none, [Key]), 'Signed'
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(
+            Entry(<<"2000">>, base64:encode(NamesSignature)), Hash, List, Opts
+        )
+    ),
+
+    %% Parameters in another order, with other spacing and with one that
+    %% isn't known
+    Reordered = <<"sig = ", Sig/binary, " ;v=1;key=", KeyId/binary, ";\texpires=2000">>,
+    ?assertEqual(ok, hex_registry:check_freshness(Reordered, Hash, List, Opts)),
+
+    %% Entries that can't be parsed are skipped, and one entry that counts is
+    %% enough
+    lists:foreach(
+        fun(Bad) ->
+            ?assertEqual(
+                {error, untrusted_freshness},
+                hex_registry:check_freshness(Bad, Hash, List, Opts)
+            ),
+            Both = <<Bad/binary, ", ", Header/binary>>,
+            ?assertEqual(ok, hex_registry:check_freshness(Both, Hash, List, Opts))
+        end,
+        [
+            <<>>,
+            <<"expires=2000">>,
+            <<"expires=soon; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=+2000; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=9000; expires=2000; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=2000; expires=9000; key=", KeyId/binary, "; sig=", Sig/binary>>,
+            <<"expires=2000; key=", KeyId/binary, "; sig=", (binary:part(Sig, 0, 10))/binary, " ",
+                (binary:part(Sig, 10, byte_size(Sig) - 10))/binary>>,
+            <<255>>,
+            <<"expires=2000; key=", (string:uppercase(KeyId))/binary, "; sig=", Sig/binary>>,
+            <<"expires=2000; key=abc; sig=", Sig/binary>>,
+            <<"expires=2000; key=", KeyId/binary, "; sig=not base64!">>,
+            <<"expires=2000; key=", KeyId/binary>>
+        ]
+    ),
+
+    %% With an expired entry and one that isn't, the response is current, and
+    %% the error has the latest expiry when all are expired
+    Old = hex_registry:build_freshness(Hash, 500, [Key]),
+    ?assertEqual(
+        ok, hex_registry:check_freshness(<<Old/binary, ", ", Header/binary>>, Hash, List, Opts)
+    ),
+    ?assertEqual(
+        {error, {freshness_expired, 2000}},
+        hex_registry:check_freshness(<<Header/binary, ", ", Old/binary>>, Hash, List, #{now => 5000})
+    ),
+    %% An expired entry by a key that isn't a freshness key doesn't count
+    OldByOther = hex_registry:build_freshness(Hash, 500, [OtherKey]),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(OldByOther, Hash, List, Opts)
+    ),
+
+    %% One entry for each key
+    TwoKeys = hex_registry:build_freshness(Hash, 2000, [OtherKey, Key]),
+    ?assertMatch([_, _], binary:split(TwoKeys, <<", ">>, [global])),
+    ok.
+
+%% A header that the Fastly repo service's implementation signed
+freshness_vector_test(_Config) ->
+    Header = <<
+        "expires=87400; key=0f84facb739748848b26b2a0ef7aee4fcac880b419f7b5944bbd1e981f6e61e9; "
+        "sig=MEUCIArUHA/P/Zroe0usqAoR0otW8Qlv+ZrowGdcbv6xvJaPAiEA7+SfHqb7DMqyhxAEneYz+QXZcmgrtjuk"
+        "6ql5qqZ/LNU="
+    >>,
+    [{'SubjectPublicKeyInfo', PublicKey, not_encrypted}] = public_key:pem_decode(<<
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZ5gpCr21fPX9OyVQKhviz4XgjRkH\n"
+        "8YnKUivlduVyCZnSmxp4be+6rsZtBVrp8k0k/joNzdJYlnp51+A1T12sAw==\n"
+        "-----END PUBLIC KEY-----\n"
+    >>),
+    List = (signing_keys([generate_key()]))#{
+        freshness_keys => [
+            #{
+                algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+                public_key => PublicKey,
+                status => 'KEY_ACTIVE'
+            }
+        ]
+    },
+    Hash = binary:decode_hex(
+        <<"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08">>
+    ),
+    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, #{now => 1000})),
+    ?assertEqual(
+        {error, {freshness_expired, 87400}},
+        hex_registry:check_freshness(Header, Hash, List, #{now => 87400})
+    ),
+    ok.
+
 unpack_too_big_test(_Config) ->
     TestPublicKey = ct:get_config({ssl_certs, test_pub}),
     MaxSize = maps:get(registry_max_uncompressed_size, hex_core:default_config()),
@@ -1284,7 +1478,12 @@ key_lists(Version, [Root | _] = Roots, [Intermediate | _] = Intermediates, Signi
     }.
 
 signing_keys(PrivateKeys) ->
-    #{version => 1, expires_at => 2000000000, signing_keys => active_keys(PrivateKeys)}.
+    #{
+        version => 1,
+        expires_at => 2000000000,
+        signing_keys => active_keys(PrivateKeys),
+        freshness_keys => []
+    }.
 
 intermediate_keys(PrivateKeys) ->
     #{
