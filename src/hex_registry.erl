@@ -646,13 +646,21 @@ parse_freshness(_Header) ->
 %% The expiry is signed as 8 bytes, so a number that doesn't fit isn't one
 %% that the signature covers
 parse_freshness_entry(Entry) ->
-    Parameters = [freshness_parameter(Part) || Part <- binary:split(Entry, <<";">>, [global])],
     try
+        Parameters = [
+            freshness_parameter(Part)
+         || Part <- binary:split(Entry, <<";">>, [global])
+        ],
         {_, Expires} = lists:keyfind(<<"expires">>, 1, Parameters),
         {_, Key} = lists:keyfind(<<"key">>, 1, Parameters),
         {_, Sig} = lists:keyfind(<<"sig">>, 1, Parameters),
+        true =
+            Expires =/= <<>> andalso
+                lists:all(
+                    fun(Digit) -> Digit >= $0 andalso Digit =< $9 end, binary_to_list(Expires)
+                ),
         ExpiresAt = binary_to_integer(Expires),
-        true = ExpiresAt >= 0 andalso ExpiresAt < (1 bsl 63),
+        true = ExpiresAt < (1 bsl 63),
         {true, #{expires => ExpiresAt, key_id => hex_decode(Key), signature => base64:decode(Sig)}}
     catch
         error:_ -> false
