@@ -68,8 +68,8 @@
     untrusted_key_list
     | key_list_rollback
     | key_list_conflict
-    | key_list_expired
-    | key_list_expiry_too_far.
+    | {key_list_expired, ExpiresAt :: integer()}
+    | {key_list_expiry_too_far, ExpiresAt :: integer()}.
 
 %% A signing key list can expire at most this many seconds from now
 -define(SIGNING_KEYS_MAX_VALIDITY, 60 * 24 * 60 * 60).
@@ -325,8 +325,9 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %%
 %% `Fetched' and `Stored' hold the files `keys/intermediate' and
 %% `keys/signing' as the repository serves them. `Stored' is `none' for a
-%% client without stored lists. Stored lists that can't be decoded, or whose
-%% intermediate key list has a version below `min_version', count as `none'.
+%% client without stored lists. Stored lists whose intermediate key list
+%% can't be decoded or has a version below `min_version' count as `none', and
+%% a stored signing key list that can't be decoded isn't used.
 %%
 %% Options:
 %%
@@ -354,9 +355,9 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %%     or than `min_version'
 %%   * `key_list_conflict' - a list has the version of the stored one and
 %%     different contents
-%%   * `key_list_expired' - a list is expired
-%%   * `key_list_expiry_too_far' - the signing key list expires more than 60
-%%     days from now
+%%   * `{key_list_expired, ExpiresAt}' - a list is expired
+%%   * `{key_list_expiry_too_far, ExpiresAt}' - the signing key list expires
+%%     more than 60 days from now
 -spec update_key_lists(key_lists(), key_lists() | none, key_lists_opts()) ->
     {ok, key_lists(), #{
         revoked := boolean(),
@@ -392,7 +393,7 @@ update_key_lists(
 %% returns `{error, key_list_rollback}'.
 -spec unpack_key_lists(key_lists(), key_lists_opts()) ->
     {ok, #{intermediate_keys := map(), signing_keys := map()}}
-    | {error, untrusted_key_list | key_list_rollback | key_list_expired}.
+    | {error, untrusted_key_list | key_list_rollback | {key_list_expired, integer()}}.
 unpack_key_lists(#{intermediate := _, signing := _} = KeyLists, #{root_keys := RootKeys} = Opts) ->
     Now = maps:get(now, Opts, erlang:system_time(second)),
     try
@@ -563,14 +564,25 @@ gunzip_and_verify_keys(Payload, KeyList, Keys) ->
 stored_key_lists(none, _MinVersion) ->
     none;
 stored_key_lists(#{intermediate := _, signing := _} = Stored, MinVersion) ->
-    try {decode_key_list(intermediate, Stored), decode_key_list(signing, Stored)} of
-        {#{list := #{version := Version}}, _Signing} when Version < MinVersion -> none;
-        {Intermediate, Signing} -> #{intermediate => Intermediate, signing => Signing}
+    try decode_key_list(intermediate, Stored) of
+        #{list := #{version := Version}} when Version < MinVersion ->
+            none;
+        Intermediate ->
+            Signing =
+                try
+                    decode_key_list(signing, Stored)
+                catch
+                    throw:{key_list_error, _} -> none
+                end,
+            #{intermediate => Intermediate, signing => Signing}
     catch
         throw:{key_list_error, _} -> none
     end.
 
 %% @private
+%% The list has to verify with the root keys that the stored list trusts and
+%% with the ones that it trusts itself, which is what unpack_key_lists/2
+%% checks once the list is stored.
 newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now) ->
     #{payload := Payload, list := #{version := Version} = List} =
         Intermediate = decode_key_list(intermediate, Fetched),
@@ -587,7 +599,8 @@ newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now) ->
             Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
                 throw({key_list_error, key_list_conflict})
     end,
-    verify_key_list(intermediate_keys, Intermediate, trusted_root_keys(RootKeys, StoredList), Now),
+    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
+    verify_key_list(intermediate_keys, Intermediate, Trusted, Now),
     List.
 
 %% @private
@@ -612,18 +625,18 @@ newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
                 false ->
                     ok
             end;
-        none ->
+        _ ->
             ok
     end,
-    ExpiresAt =< Now andalso throw({key_list_error, key_list_expired}),
+    ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
     ExpiresAt > Now + ?SIGNING_KEYS_MAX_VALIDITY andalso
-        throw({key_list_error, key_list_expiry_too_far}),
+        throw({key_list_error, {key_list_expiry_too_far, ExpiresAt}}),
     List.
 
 %% @private
 verify_key_list(KeyList, #{list := #{expires_at := ExpiresAt}} = Decoded, Keys, Now) ->
     signed_key_list(KeyList, Decoded, Keys) orelse throw({key_list_error, untrusted_key_list}),
-    ExpiresAt =< Now andalso throw({key_list_error, key_list_expired}),
+    ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
     ok.
 
 %% @private
@@ -655,6 +668,8 @@ decode_key_list(Name, KeyLists) ->
 %% @private
 revoked(none, _Intermediate, _Signing) ->
     false;
+revoked(#{intermediate := #{list := StoredIntermediate}, signing := none}, Intermediate, Signing) ->
+    usable_public_keys(StoredIntermediate, #{}) -- usable_public_keys(Intermediate, Signing) =/= [];
 revoked(
     #{intermediate := #{list := StoredIntermediate}, signing := #{list := StoredSigning}},
     Intermediate,

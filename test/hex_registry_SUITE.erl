@@ -948,6 +948,17 @@ update_key_lists_rollback_test(_Config) ->
         hex_registry:update_key_lists(key_lists(2, [Root], [Intermediate], [Signing]), V2, Opts)
     ),
 
+    %% A stored signing key list that can't be decoded leaves the stored
+    %% intermediate key list in use
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(V1, V2#{signing := <<"garbage">>}, Opts)
+    ),
+    ?assertMatch(
+        {ok, V2, #{revoked := false}},
+        hex_registry:update_key_lists(V2, V2#{signing := <<"garbage">>}, Opts)
+    ),
+
     %% min_version
     ?assertEqual(
         {error, key_list_rollback},
@@ -988,7 +999,8 @@ update_key_lists_expiry_test(_Config) ->
 
     ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Fetched, none, Opts#{now => 1999})),
     ?assertEqual(
-        {error, key_list_expired}, hex_registry:update_key_lists(Fetched, none, Opts#{now => 2000})
+        {error, {key_list_expired, 2000}},
+        hex_registry:update_key_lists(Fetched, none, Opts#{now => 2000})
     ),
 
     Day = 24 * 60 * 60,
@@ -1012,12 +1024,12 @@ update_key_lists_expiry_test(_Config) ->
         {ok, _, _}, hex_registry:update_key_lists(Lists(60 * Day), none, Opts#{now => 0})
     ),
     ?assertEqual(
-        {error, key_list_expiry_too_far},
+        {error, {key_list_expiry_too_far, 60 * Day + 1}},
         hex_registry:update_key_lists(Lists(60 * Day + 1), none, Opts#{now => 0})
     ),
     %% The intermediate key list has no such limit
     ?assertEqual(
-        {error, key_list_expired},
+        {error, {key_list_expired, 10}},
         hex_registry:update_key_lists(Lists(10), none, Opts#{now => 10})
     ),
     ok.
@@ -1087,6 +1099,12 @@ update_key_lists_revoked_test(_Config) ->
     StoredRevoking = Stored#{intermediate := RevokesRoot(2, [BackupRoot])},
     ?assertMatch(
         {ok, _, #{revoked := true}}, hex_registry:update_key_lists(StoredRevoking, Stored, Opts)
+    ),
+    %% A list that revokes the root key that signed it is one that
+    %% unpack_key_lists/2 rejects, so it isn't returned for storing
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Stored#{intermediate := RevokesRoot(2, [Root])}, Stored, Opts)
     ),
     ?assertEqual(
         {error, untrusted_key_list},
@@ -1180,7 +1198,8 @@ unpack_key_lists_test(_Config) ->
     ?assertEqual(active_keys([Signing]), maps:get(signing_keys, SigningList)),
 
     ?assertEqual(
-        {error, key_list_expired}, hex_registry:unpack_key_lists(KeyLists, Opts#{now := 2000})
+        {error, {key_list_expired, 2000}},
+        hex_registry:unpack_key_lists(KeyLists, Opts#{now := 2000})
     ),
     ?assertMatch({ok, _}, hex_registry:unpack_key_lists(KeyLists, Opts#{min_version => 1})),
     ?assertEqual(

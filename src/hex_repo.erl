@@ -11,7 +11,6 @@
     get_docs/3,
     get_docs_to_file/4,
     get_public_key/1,
-    get_key_lists/1,
     update_key_lists/1,
     get_hex_installs/1,
     fingerprint/1,
@@ -220,37 +219,11 @@ get_public_key(Config) ->
     end.
 
 %% @doc
-%% Gets the files `keys/intermediate' and `keys/signing' from the repository,
-%% without verifying them.
+%% Gets the key lists from the repository, the files `keys/intermediate' and
+%% `keys/signing', and checks them against the `repo_root_keys',
+%% `repo_min_key_list_version' and `repo_key_lists' of the config.
 %%
-%% Organization repositories use the key lists of their repository, so the
-%% files are fetched without `repo_organization' and without `repo_key'.
-%%
-%% Examples:
-%%
-%% ```
-%% > hex_repo:get_key_lists(Config).
-%% {ok, #{intermediate => <<31,139,...>>, signing => <<31,139,...>>}}
-%% '''
-%% @end
--spec get_key_lists(hex_core:config()) ->
-    {ok, #{intermediate := binary(), signing := binary()}} | {error, key_list_unavailable}.
-get_key_lists(Config) when is_map(Config) ->
-    Config1 = Config#{repo_organization => undefined},
-    case get_key_list(Config1, "intermediate") of
-        {ok, Intermediate} ->
-            case get_key_list(Config1, "signing") of
-                {ok, Signing} -> {ok, #{intermediate => Intermediate, signing => Signing}};
-                {error, _} = Error -> Error
-            end;
-        {error, _} = Error ->
-            Error
-    end.
-
-%% @doc
-%% Gets the key lists from the repository and checks them against the
-%% `repo_root_keys', `repo_min_key_list_version' and `repo_key_lists' of the
-%% config.
+%% Returns `{error, key_list_unavailable}' when a file can't be fetched.
 %%
 %% Returns the key lists to store and to pass as `repo_key_lists' from then
 %% on. See {@link hex_registry:update_key_lists/3} for the second map of the
@@ -457,6 +430,21 @@ root_key_der(Pem) ->
     case public_key:pem_decode(Pem) of
         [{'SubjectPublicKeyInfo', Der, not_encrypted}] -> Der;
         _ -> erlang:error({bad_root_key, Pem})
+    end.
+
+%% @private
+%% Organization repositories use the key lists of their repository, so the
+%% files are fetched without `repo_organization' and without `repo_key'.
+get_key_lists(Config) ->
+    Config1 = Config#{repo_organization => undefined},
+    case get_key_list(Config1, "intermediate") of
+        {ok, Intermediate} ->
+            case get_key_list(Config1, "signing") of
+                {ok, Signing} -> {ok, #{intermediate => Intermediate, signing => Signing}};
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
     end.
 
 %% @private

@@ -33,7 +33,6 @@ all() ->
         get_docs_to_file_test,
         get_hex_installs_test,
         get_public_key_test,
-        get_key_lists_test,
         update_key_lists_test,
         root_keys_test,
         root_keys_organization_test,
@@ -210,44 +209,6 @@ get_public_key_test(_Config) ->
     ),
     ok.
 
-get_key_lists_test(_Config) ->
-    Fixtures = #{
-        <<"https://repo.test/keys/intermediate">> => fun(_) -> {ok, {200, #{}, <<"i">>}} end,
-        <<"https://repo.test/keys/signing">> => fun(_) -> {ok, {200, #{}, <<"s">>}} end
-    },
-    Config = fixtures_config(Fixtures),
-    ?assertEqual(
-        {ok, #{intermediate => <<"i">>, signing => <<"s">>}}, hex_repo:get_key_lists(Config)
-    ),
-
-    %% The lists of an organization repository are the ones of its repository,
-    %% fetched without the repository key and without an ETag
-    NoCredentials = fun(Body) ->
-        fun(Headers) ->
-            ?assertEqual(#{}, maps:with([<<"authorization">>, <<"if-none-match">>], Headers)),
-            {ok, {200, #{}, Body}}
-        end
-    end,
-    OrgConfig = (fixtures_config(#{
-        <<"https://repo.test/keys/intermediate">> => NoCredentials(<<"i">>),
-        <<"https://repo.test/keys/signing">> => NoCredentials(<<"s">>)
-    }))#{
-        repo_organization => <<"myorg">>, repo_key => <<"key">>, http_etag => <<"\"etag\"">>
-    },
-    ?assertEqual(
-        {ok, #{intermediate => <<"i">>, signing => <<"s">>}}, hex_repo:get_key_lists(OrgConfig)
-    ),
-
-    Missing = fixtures_config(Fixtures#{
-        <<"https://repo.test/keys/signing">> => fun(_) -> {ok, {404, #{}, <<>>}} end
-    }),
-    ?assertEqual({error, key_list_unavailable}, hex_repo:get_key_lists(Missing)),
-    Unreachable = fixtures_config(Fixtures#{
-        <<"https://repo.test/keys/intermediate">> => fun(_) -> {error, timeout} end
-    }),
-    ?assertEqual({error, key_list_unavailable}, hex_repo:get_key_lists(Unreachable)),
-    ok.
-
 update_key_lists_test(_Config) ->
     #{root_pem := RootPem, key_lists := V1} = Keys = root_keys_fixture(1),
     #{key_lists := V2} = root_keys_fixture(2, Keys),
@@ -276,6 +237,15 @@ update_key_lists_test(_Config) ->
     ?assertEqual(
         {error, key_list_unavailable},
         hex_repo:update_key_lists((fixtures_config(#{}))#{repo_root_keys => [RootPem]})
+    ),
+    #{intermediate := V2Intermediate} = V2,
+    Unreachable = fixtures_config(#{
+        <<"https://repo.test/keys/intermediate">> => fun(_) -> {ok, {200, #{}, V2Intermediate}} end,
+        <<"https://repo.test/keys/signing">> => fun(_) -> {error, timeout} end
+    }),
+    ?assertEqual(
+        {error, key_list_unavailable},
+        hex_repo:update_key_lists(Unreachable#{repo_root_keys => [RootPem]})
     ),
     ?assertError(
         {bad_root_key, <<"not a key">>},
@@ -372,6 +342,25 @@ root_keys_organization_test(_Config) ->
     },
 
     {ok, Updated, _} = hex_repo:update_key_lists(Config),
+
+    %% The lists are fetched without the repository key and without an ETag
+    #{intermediate := Intermediate, signing := SigningList} = KeyLists,
+    NoCredentials = fun(Body) ->
+        fun(Headers) ->
+            ?assertEqual(#{}, maps:with([<<"authorization">>, <<"if-none-match">>], Headers)),
+            {ok, {200, #{}, Body}}
+        end
+    end,
+    WithCredentials = (fixtures_config(#{
+        <<"https://repo.test/keys/intermediate">> => NoCredentials(Intermediate),
+        <<"https://repo.test/keys/signing">> => NoCredentials(SigningList)
+    }))#{
+        repo_root_keys => [RootPem],
+        repo_organization => <<"myorg">>,
+        repo_key => <<"key">>,
+        http_etag => <<"\"etag\"">>
+    },
+    ?assertMatch({ok, KeyLists, _}, hex_repo:update_key_lists(WithCredentials)),
     ?assertMatch(
         {ok, {200, _, #{name := <<"strict">>}}},
         hex_repo:get_policy(Config#{repo_key_lists => Updated}, <<"strict">>)
