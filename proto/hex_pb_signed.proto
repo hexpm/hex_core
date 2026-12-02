@@ -14,7 +14,7 @@ message Signed {
 message Signature {
   // SHA-256 of the key's DER-encoded SubjectPublicKeyInfo
   required bytes key_id = 1;
-  // For KEY_ALGORITHM_ECDSA_P256_SHA256, the DER-encoded Ecdsa-Sig-Value
+  // For the ECDSA algorithms, the DER-encoded Ecdsa-Sig-Value
   required bytes signature = 2;
 }
 
@@ -62,6 +62,7 @@ enum KeyAlgorithm {
   // Clients skip the key
   KEY_ALGORITHM_UNSPECIFIED = 0;
   KEY_ALGORITHM_ECDSA_P256_SHA256 = 1;
+  KEY_ALGORITHM_ECDSA_P384_SHA384 = 2;
 }
 
 enum KeyStatus {

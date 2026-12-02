@@ -3,6 +3,7 @@
 -compile([export_all]).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include_lib("common_test/include/ct.hrl").
 
 -define(DEFAULT_HTTP_ADAPTER_CONFIG, #{profile => default}).
@@ -36,6 +37,7 @@ all() ->
         update_key_lists_test,
         root_keys_test,
         root_keys_organization_test,
+        root_keys_p384_test,
         freshness_test,
         repo_org_not_set,
         fingerprint_test,
@@ -377,6 +379,38 @@ root_keys_organization_test(_Config) ->
     ),
     ok.
 
+root_keys_p384_test(_Config) ->
+    Generate = fun(Curve) -> public_key:generate_key({namedCurve, Curve}) end,
+    #{root_pem := RootPem, signing := Signing, key_lists := KeyLists} =
+        root_keys_fixture(1, #{
+            root => Generate(secp384r1),
+            intermediate => Generate(secp256r1),
+            signing => Generate(secp256r1)
+        }),
+    Names = #{repository => <<"hexpm">>, packages => [#{name => <<"ecto">>}]},
+    Config = (key_lists_config(KeyLists, #{
+        <<"https://repo.test/names">> => fun(_) ->
+            {ok, {200, #{}, hex_registry:build_names(Names, none, [Signing])}}
+        end
+    }))#{
+        repo_root_keys => [RootPem]
+    },
+
+    {ok, Updated, _} = hex_repo:update_key_lists(Config),
+    ?assertMatch(
+        {ok, {200, _, #{packages := [_]}}}, hex_repo:get_names(Config#{repo_key_lists => Updated})
+    ),
+
+    %% A root key on a curve that isn't P-256 or P-384
+    #'ECPrivateKey'{parameters = P521, publicKey = Point} = Generate(secp521r1),
+    P521Pem = public_key:pem_encode([
+        public_key:pem_entry_encode('SubjectPublicKeyInfo', {#'ECPoint'{point = Point}, P521})
+    ]),
+    ?assertError(
+        {bad_root_key, P521Pem}, hex_repo:update_key_lists(Config#{repo_root_keys => [P521Pem]})
+    ),
+    ok.
+
 freshness_test(_Config) ->
     Keys = root_keys_fixture(1),
     Freshness = public_key:generate_key({namedCurve, secp256r1}),
@@ -549,11 +583,9 @@ root_keys_fixture(
 ) ->
     ExpiresAt = erlang:system_time(second) + 24 * 60 * 60,
     Active = fun(Key) ->
-        #{
-            algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
-            public_key => hex_registry:public_key_der(Key),
-            status => 'KEY_ACTIVE'
-        }
+        PublicKey = hex_registry:public_key_der(Key),
+        {ok, Algorithm} = hex_registry:public_key_algorithm(PublicKey),
+        #{algorithm => Algorithm, public_key => PublicKey, status => 'KEY_ACTIVE'}
     end,
     KeyLists = #{
         intermediate => hex_registry:build_intermediate_keys(

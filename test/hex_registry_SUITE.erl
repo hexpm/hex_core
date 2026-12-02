@@ -28,6 +28,7 @@ all() ->
         update_key_lists_revoked_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
+        p384_test,
         root_threshold_test,
         freshness_test,
         freshness_vector_test,
@@ -414,8 +415,13 @@ signatures_key_status_test(_Config) ->
     ?assertEqual(
         {error, bad_signature}, Verify([Active#{algorithm := 'KEY_ALGORITHM_UNSPECIFIED'}])
     ),
-    ?assertEqual({error, bad_signature}, Verify([Active#{algorithm := 2}])),
-    ?assertEqual({ok, Payload}, Verify([Active#{algorithm := 2}, Active])),
+    ?assertEqual({error, bad_signature}, Verify([Active#{algorithm := 9}])),
+    ?assertEqual({ok, Payload}, Verify([Active#{algorithm := 9}, Active])),
+    %% A key on another curve than its algorithm names
+    ?assertEqual(
+        {error, bad_signature},
+        Verify([Active#{algorithm := 'KEY_ALGORITHM_ECDSA_P384_SHA384'}])
+    ),
 
     ?assertEqual({error, bad_signature}, Verify([maps:remove(status, Active)])),
     ?assertEqual({error, bad_signature}, Verify([Active#{status := 'KEY_STATUS_UNSPECIFIED'}])),
@@ -438,11 +444,11 @@ signatures_key_status_test(_Config) ->
         )
     ),
 
-    %% Field 1 = 2 and field 3 = 4 are values that the enums don't define
+    %% Field 1 = 9 and field 3 = 4 are values that the enums don't define
     UnknownKey = hex_pb_signed:decode_msg(
-        <<8, 2, 18, (byte_size(PublicKey)), PublicKey/binary, 24, 4>>, 'Key'
+        <<8, 9, 18, (byte_size(PublicKey)), PublicKey/binary, 24, 4>>, 'Key'
     ),
-    ?assertEqual(#{algorithm => 2, public_key => PublicKey, status => 4}, UnknownKey),
+    ?assertEqual(#{algorithm => 9, public_key => PublicKey, status => 4}, UnknownKey),
     ?assertEqual({error, bad_signature}, Verify([UnknownKey])),
     ?assertEqual({error, bad_signature}, Verify([UnknownKey#{status := 'KEY_ACTIVE'}])),
     ?assertEqual(
@@ -1237,6 +1243,84 @@ unpack_key_lists_test(_Config) ->
     ?assertEqual(
         {error, untrusted_key_list},
         hex_registry:unpack_key_lists(KeyLists#{intermediate := SelfRevoked}, Opts)
+    ),
+    ok.
+
+p384_test(_Config) ->
+    Root = public_key:generate_key({namedCurve, secp384r1}),
+    Backup = public_key:generate_key({namedCurve, secp384r1}),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    RootDer = hex_registry:public_key_der(Root),
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384'}, hex_registry:public_key_algorithm(RootDer)
+    ),
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256'},
+        hex_registry:public_key_algorithm(hex_registry:public_key_der(Intermediate))
+    ),
+    ?assertEqual(error, hex_registry:public_key_algorithm(<<"not a key">>)),
+    #'ECPrivateKey'{parameters = P521, publicKey = P521Point} =
+        public_key:generate_key({namedCurve, secp521r1}),
+    {'SubjectPublicKeyInfo', P521Der, not_encrypted} =
+        public_key:pem_entry_encode('SubjectPublicKeyInfo', {#'ECPoint'{point = P521Point}, P521}),
+    ?assertEqual(error, hex_registry:public_key_algorithm(P521Der)),
+
+    P384Key = fun(Key) ->
+        #{
+            algorithm => 'KEY_ALGORITHM_ECDSA_P384_SHA384',
+            public_key => hex_registry:public_key_der(Key),
+            status => 'KEY_ACTIVE'
+        }
+    end,
+    RootKeys = [P384Key(Root), P384Key(Backup)],
+    Opts = #{root_keys => RootKeys, root_threshold => 2, now => 1000},
+    #{signing := SigningFile} = key_lists(1, [Intermediate], [Intermediate], [Signing]),
+    Lists = fun(Signers) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                Signers
+            ),
+            signing => SigningFile
+        }
+    end,
+
+    %% P-384 root keys sign the list of a P-256 intermediate key
+    Signed = Lists([Root, Backup]),
+    ?assertMatch({ok, Signed, _}, hex_registry:update_key_lists(Signed, none, Opts)),
+    {ok, #{signing_keys := SigningList}} = hex_registry:unpack_key_lists(Signed, Opts),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    ?assertMatch(
+        {ok, _},
+        hex_registry:decode_and_verify_signatures(
+            zlib:gunzip(hex_registry:build_names(Names, none, [Signing])), names, SigningList
+        )
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list}, hex_registry:update_key_lists(Lists([Root]), none, Opts)
+    ),
+
+    %% The signature is over SHA-384
+    #{payload := Payload, signatures := [#{signature := Signature} | _]} =
+        hex_pb_signed:decode_msg(zlib:gunzip(maps:get(intermediate, Signed)), 'SignedKeys'),
+    Message = <<"hex-registry-intermediate-keys\n", Payload/binary>>,
+    {_, PublicKey} = {
+        #'ECPoint'{}, public_key:pem_entry_decode({'SubjectPublicKeyInfo', RootDer, not_encrypted})
+    },
+    ?assert(public_key:verify(Message, sha384, Signature, PublicKey)),
+    ?assertNot(public_key:verify(Message, sha256, Signature, PublicKey)),
+
+    %% A P-384 key that is configured as a P-256 key doesn't verify
+    Mislabeled = [Key#{algorithm := 'KEY_ALGORITHM_ECDSA_P256_SHA256'} || Key <- RootKeys],
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Signed, none, Opts#{root_keys := Mislabeled})
     ),
     ok.
 

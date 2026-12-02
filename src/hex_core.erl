@@ -46,7 +46,8 @@
 %% * `repo_public_key' - Public key used to verify the repository signature
 %%   (defaults to hexpm public key `https://hex.pm/docs/public_keys').
 %%
-%% * `repo_root_keys' - List of PEM-encoded root public keys. When set, registry
+%% * `repo_root_keys' - List of PEM-encoded root public keys, ECDSA P-256 or
+%%   P-384. When set, registry
 %%   resources are verified with the key lists in `repo_key_lists' and
 %%   `repo_public_key' isn't used (default: `undefined').
 %%
