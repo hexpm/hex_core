@@ -22,6 +22,12 @@ all() ->
         signatures_key_status_test,
         key_lists_test,
         trusted_root_keys_test,
+        update_key_lists_test,
+        update_key_lists_rollback_test,
+        update_key_lists_expiry_test,
+        update_key_lists_revoked_test,
+        update_key_lists_retiring_test,
+        unpack_key_lists_test,
         sign_fun_test,
         sign_fun_bad_signature_test,
         signed_bytes_test,
@@ -815,6 +821,422 @@ trusted_root_keys_test(_Config) ->
     ),
     ok.
 
+update_key_lists_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    RootKeys = active_keys([Root]),
+    Opts = #{root_keys => RootKeys, now => 1000},
+    Fetched = key_lists(1, [Root], [Intermediate], [Signing]),
+
+    ?assertEqual(
+        {ok, Fetched, #{revoked => false, root_keys_retiring => false, retires_at => undefined}},
+        hex_registry:update_key_lists(Fetched, none, Opts)
+    ),
+    ?assertMatch({ok, Fetched, _}, hex_registry:update_key_lists(Fetched, Fetched, Opts)),
+    %% Keys of the result that aren't key lists are dropped
+    ?assertMatch(
+        {ok, Fetched, _}, hex_registry:update_key_lists(Fetched#{etag => <<"a">>}, none, Opts)
+    ),
+
+    %% Stored lists that can't be decoded count as no stored lists
+    ?assertMatch(
+        {ok, Fetched, #{revoked := false}},
+        hex_registry:update_key_lists(
+            Fetched, #{intermediate => <<"garbage">>, signing => <<"garbage">>}, Opts
+        )
+    ),
+
+    OtherRoot = generate_key(),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched, none, Opts#{root_keys := active_keys([OtherRoot])})
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched, none, Opts#{root_keys := []})
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(
+            Fetched#{intermediate := zlib:gzip(<<"garbage!">>)}, none, Opts
+        )
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched#{signing := <<"not gzip">>}, none, Opts)
+    ),
+
+    %% A signing key list by a key that the intermediate key list doesn't name,
+    %% by a root key, and by an intermediate key that isn't active
+    #{signing := BySigningKey} = key_lists(1, [Root], [Signing], [Signing]),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched#{signing := BySigningKey}, none, Opts)
+    ),
+    #{signing := ByRoot} = key_lists(1, [Root], [Root], [Signing]),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched#{signing := ByRoot}, none, Opts)
+    ),
+    [IntermediateKey] = active_keys([Intermediate]),
+    Revoking = hex_registry:build_intermediate_keys(
+        #{
+            version => 1,
+            expires_at => 2000,
+            intermediate_keys => [IntermediateKey#{status := 'KEY_REVOKED'}],
+            root_keys => RootKeys
+        },
+        [Root]
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched#{intermediate := Revoking}, none, Opts)
+    ),
+
+    %% The intermediate key list is signed with its own prefix
+    #{signing := SigningFile} = Fetched,
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Fetched#{intermediate := SigningFile}, none, Opts)
+    ),
+    ok.
+
+update_key_lists_rollback_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    V1 = key_lists(1, [Root], [Intermediate], [Signing]),
+    V2 = key_lists(2, [Root], [Intermediate], [Signing]),
+
+    ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, V1, Opts)),
+    #{intermediate := I1, signing := S1} = V1,
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(V2#{intermediate := I1}, V2, Opts)
+    ),
+    ?assertEqual(
+        {error, key_list_rollback}, hex_registry:update_key_lists(V2#{signing := S1}, V2, Opts)
+    ),
+
+    %% The same version with other contents
+    Other = key_lists(2, [Root], [Intermediate], [Signing, generate_key()]),
+    #{signing := OtherSigning} = Other,
+    ?assertEqual(
+        {error, key_list_conflict},
+        hex_registry:update_key_lists(V2#{signing := OtherSigning}, V2, Opts)
+    ),
+    OtherIntermediate = hex_registry:build_intermediate_keys(
+        #{
+            version => 2,
+            expires_at => 3000,
+            intermediate_keys => active_keys([Intermediate]),
+            root_keys => active_keys([Root])
+        },
+        [Root]
+    ),
+    ?assertEqual(
+        {error, key_list_conflict},
+        hex_registry:update_key_lists(V2#{intermediate := OtherIntermediate}, V2, Opts)
+    ),
+
+    %% A list signed again with the same contents isn't a conflict
+    ?assertNotEqual(V2, key_lists(2, [Root], [Intermediate], [Signing])),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(key_lists(2, [Root], [Intermediate], [Signing]), V2, Opts)
+    ),
+
+    %% A stored signing key list that can't be decoded leaves the stored
+    %% intermediate key list in use
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(V1, V2#{signing := <<"garbage">>}, Opts)
+    ),
+    ?assertMatch(
+        {ok, V2, #{revoked := false}},
+        hex_registry:update_key_lists(V2, V2#{signing := <<"garbage">>}, Opts)
+    ),
+
+    %% min_version
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(V1, none, Opts#{min_version => 2})
+    ),
+    ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, none, Opts#{min_version => 2})),
+    %% Stored lists below min_version are dropped, so the stored signing key
+    %% list with version 5 doesn't count
+    Stored = V1#{signing := maps:get(signing, key_lists(5, [Root], [Intermediate], [Signing]))},
+    ?assertEqual(
+        {error, key_list_rollback}, hex_registry:update_key_lists(V2, Stored, Opts)
+    ),
+    ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, Stored, Opts#{min_version => 2})),
+
+    %% A stored signing key list that no usable intermediate key signed
+    %% doesn't count for the rollback check
+    NewIntermediate = generate_key(),
+    Replaced = key_lists(3, [Root], [NewIntermediate], [Signing]),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Replaced#{
+                signing := maps:get(signing, key_lists(1, [Root], [NewIntermediate], [Signing]))
+            },
+            V2,
+            Opts
+        )
+    ),
+    ok.
+
+update_key_lists_expiry_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root])},
+    %% Both lists expire at 2000
+    Fetched = key_lists(1, [Root], [Intermediate], [Signing]),
+
+    ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Fetched, none, Opts#{now => 1999})),
+    ?assertEqual(
+        {error, {key_list_expired, 2000}},
+        hex_registry:update_key_lists(Fetched, none, Opts#{now => 2000})
+    ),
+
+    Day = 24 * 60 * 60,
+    Signed = fun(ExpiresAt) ->
+        hex_registry:build_signing_keys(
+            #{version => 1, expires_at => ExpiresAt, signing_keys => active_keys([Signing])},
+            [Intermediate]
+        )
+    end,
+    LongIntermediate = hex_registry:build_intermediate_keys(
+        #{
+            version => 1,
+            expires_at => 1000 * Day,
+            intermediate_keys => active_keys([Intermediate]),
+            root_keys => active_keys([Root])
+        },
+        [Root]
+    ),
+    Lists = fun(ExpiresAt) -> #{intermediate => LongIntermediate, signing => Signed(ExpiresAt)} end,
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(60 * Day), none, Opts#{now => 0})
+    ),
+    ?assertEqual(
+        {error, {key_list_expiry_too_far, 60 * Day + 1}},
+        hex_registry:update_key_lists(Lists(60 * Day + 1), none, Opts#{now => 0})
+    ),
+    %% The intermediate key list has no such limit
+    ?assertEqual(
+        {error, {key_list_expired, 10}},
+        hex_registry:update_key_lists(Lists(10), none, Opts#{now => 10})
+    ),
+    ok.
+
+update_key_lists_revoked_test(_Config) ->
+    Root = generate_key(),
+    BackupRoot = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    NewSigning = generate_key(),
+    Opts = #{root_keys => active_keys([Root, BackupRoot]), now => 1000},
+    Stored = key_lists(1, [Root], [Intermediate], [Signing, NewSigning]),
+
+    %% A key that is added doesn't revoke anything
+    ?assertMatch(
+        {ok, _, #{revoked := false}},
+        hex_registry:update_key_lists(
+            key_lists(2, [Root], [Intermediate], [Signing, NewSigning, generate_key()]),
+            Stored,
+            Opts
+        )
+    ),
+    %% A signing key that is left out
+    ?assertMatch(
+        {ok, _, #{revoked := true}},
+        hex_registry:update_key_lists(
+            key_lists(2, [Root], [Intermediate], [NewSigning]), Stored, Opts
+        )
+    ),
+    %% A signing key that is marked revoked
+    [SigningKey, NewSigningKey] = active_keys([Signing, NewSigning]),
+    MarkedRevoked = Stored#{
+        signing := hex_registry:build_signing_keys(
+            #{
+                version => 2,
+                expires_at => 2000,
+                signing_keys => [SigningKey#{status := 'KEY_REVOKED'}, NewSigningKey]
+            },
+            [Intermediate]
+        )
+    },
+    ?assertMatch(
+        {ok, _, #{revoked := true}}, hex_registry:update_key_lists(MarkedRevoked, Stored, Opts)
+    ),
+    %% An intermediate key that is replaced
+    NewIntermediate = generate_key(),
+    ?assertMatch(
+        {ok, _, #{revoked := true}},
+        hex_registry:update_key_lists(
+            key_lists(2, [Root], [NewIntermediate], [Signing, NewSigning]), Stored, Opts
+        )
+    ),
+
+    %% A root key that the stored list revokes isn't trusted for the next list
+    [RootKey, BackupRootKey] = active_keys([Root, BackupRoot]),
+    RevokesRoot = fun(Version, Signers) ->
+        hex_registry:build_intermediate_keys(
+            #{
+                version => Version,
+                expires_at => 2000,
+                intermediate_keys => active_keys([Intermediate]),
+                root_keys => [RootKey#{status := 'KEY_REVOKED'}, BackupRootKey]
+            },
+            Signers
+        )
+    end,
+    StoredRevoking = Stored#{intermediate := RevokesRoot(2, [BackupRoot])},
+    ?assertMatch(
+        {ok, _, #{revoked := true}}, hex_registry:update_key_lists(StoredRevoking, Stored, Opts)
+    ),
+    %% A list that revokes the root key that signed it is one that
+    %% unpack_key_lists/2 rejects, so it isn't returned for storing
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Stored#{intermediate := RevokesRoot(2, [Root])}, Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(
+            Stored#{intermediate := RevokesRoot(3, [Root])}, StoredRevoking, Opts
+        )
+    ),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Stored#{intermediate := RevokesRoot(3, [BackupRoot])}, StoredRevoking, Opts
+        )
+    ),
+    ok.
+
+update_key_lists_retiring_test(_Config) ->
+    Root = generate_key(),
+    BackupRoot = generate_key(),
+    NewRoot = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root, BackupRoot]), now => 1000},
+    [RootKey, BackupRootKey, NewRootKey] = active_keys([Root, BackupRoot, NewRoot]),
+    #{signing := SigningFile} = key_lists(1, [Root], [Intermediate], [Signing]),
+    Lists = fun(RootKeys) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                [Root, NewRoot]
+            ),
+            signing => SigningFile
+        }
+    end,
+
+    ?assertMatch(
+        {ok, _, #{root_keys_retiring := false, retires_at := undefined}},
+        hex_registry:update_key_lists(Lists([RootKey, BackupRootKey, NewRootKey]), none, Opts)
+    ),
+    %% One configured root key is still active
+    ?assertMatch(
+        {ok, _, #{root_keys_retiring := false}},
+        hex_registry:update_key_lists(
+            Lists([
+                RootKey#{status := 'KEY_RETIRING', retires_at => 5000}, BackupRootKey, NewRootKey
+            ]),
+            none,
+            Opts
+        )
+    ),
+    ?assertMatch(
+        {ok, _, #{root_keys_retiring := true, retires_at := 6000}},
+        hex_registry:update_key_lists(
+            Lists([
+                RootKey#{status := 'KEY_RETIRING', retires_at => 5000},
+                BackupRootKey#{status := 'KEY_RETIRING', retires_at => 6000},
+                NewRootKey
+            ]),
+            none,
+            Opts
+        )
+    ),
+    ?assertMatch(
+        {ok, _, #{root_keys_retiring := true, retires_at := undefined}},
+        hex_registry:update_key_lists(
+            Lists([
+                RootKey#{status := 'KEY_RETIRING'},
+                BackupRootKey#{status := 'KEY_REVOKED'},
+                NewRootKey
+            ]),
+            none,
+            Opts
+        )
+    ),
+    ok.
+
+unpack_key_lists_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    KeyLists = key_lists(1, [Root], [Intermediate], [Signing]),
+
+    {ok, #{intermediate_keys := IntermediateList, signing_keys := SigningList}} =
+        hex_registry:unpack_key_lists(KeyLists, Opts),
+    ?assertEqual(active_keys([Intermediate]), maps:get(intermediate_keys, IntermediateList)),
+    ?assertEqual(active_keys([Signing]), maps:get(signing_keys, SigningList)),
+
+    ?assertEqual(
+        {error, {key_list_expired, 2000}},
+        hex_registry:unpack_key_lists(KeyLists, Opts#{now := 2000})
+    ),
+    ?assertMatch({ok, _}, hex_registry:unpack_key_lists(KeyLists, Opts#{min_version => 1})),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:unpack_key_lists(KeyLists, Opts#{min_version => 2})
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(KeyLists, Opts#{root_keys := active_keys([generate_key()])})
+    ),
+    #{signing := OtherSigning} = key_lists(1, [Root], [generate_key()], [Signing]),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(KeyLists#{signing := OtherSigning}, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(KeyLists#{intermediate := <<"garbage">>}, Opts)
+    ),
+
+    %% A root key that the list itself revokes didn't sign it
+    [RootKey] = active_keys([Root]),
+    SelfRevoked = hex_registry:build_intermediate_keys(
+        #{
+            version => 1,
+            expires_at => 2000,
+            intermediate_keys => active_keys([Intermediate]),
+            root_keys => [RootKey#{status := 'KEY_REVOKED'}]
+        },
+        [Root]
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(KeyLists#{intermediate := SelfRevoked}, Opts)
+    ),
+    ok.
+
 unpack_too_big_test(_Config) ->
     TestPublicKey = ct:get_config({ssl_certs, test_pub}),
     MaxSize = maps:get(registry_max_uncompressed_size, hex_core:default_config()),
@@ -841,6 +1263,25 @@ active_keys(PrivateKeys) ->
         }
      || PrivateKey <- PrivateKeys
     ].
+
+%% Both lists expire at 2000. The first root key signs the intermediate key
+%% list and the first intermediate key signs the signing key list.
+key_lists(Version, [Root | _] = Roots, [Intermediate | _] = Intermediates, Signing) ->
+    #{
+        intermediate => hex_registry:build_intermediate_keys(
+            #{
+                version => Version,
+                expires_at => 2000,
+                intermediate_keys => active_keys(Intermediates),
+                root_keys => active_keys(Roots)
+            },
+            [Root]
+        ),
+        signing => hex_registry:build_signing_keys(
+            #{version => Version, expires_at => 2000, signing_keys => active_keys(Signing)},
+            [Intermediate]
+        )
+    }.
 
 signing_keys(PrivateKeys) ->
     #{version => 1, expires_at => 2000000000, signing_keys => active_keys(PrivateKeys)}.
