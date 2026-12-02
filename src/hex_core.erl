@@ -55,7 +55,8 @@
 %%   stores them between calls (default: `undefined').
 %%
 %% * `repo_min_key_list_version' - The lowest version of the intermediate key
-%%   list that {@link hex_repo:update_key_lists/1} accepts (default: `0').
+%%   list that is accepted, from the repository and in `repo_key_lists'
+%%   (default: `0').
 %%
 %% * `repo_url' - URL to the repository (default: `https://repo.hex.pm').
 %%

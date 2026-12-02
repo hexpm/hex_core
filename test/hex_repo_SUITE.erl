@@ -317,6 +317,12 @@ root_keys_test(_Config) ->
         {error, untrusted_signature}, hex_repo:get_names(Config#{repo_key_lists => undefined})
     ),
 
+    %% Stored key lists below the lowest version the client accepts
+    ?assertEqual(
+        {error, untrusted_signature},
+        hex_repo:get_names(Config#{repo_min_key_list_version => 2})
+    ),
+
     %% Key lists that another root key signed
     #{key_lists := OtherKeyLists} = root_keys_fixture(1),
     ?assertEqual(

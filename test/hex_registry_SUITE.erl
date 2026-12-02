@@ -1182,6 +1182,11 @@ unpack_key_lists_test(_Config) ->
     ?assertEqual(
         {error, key_list_expired}, hex_registry:unpack_key_lists(KeyLists, Opts#{now := 2000})
     ),
+    ?assertMatch({ok, _}, hex_registry:unpack_key_lists(KeyLists, Opts#{min_version => 1})),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:unpack_key_lists(KeyLists, Opts#{min_version => 2})
+    ),
     ?assertEqual(
         {error, untrusted_key_list},
         hex_registry:unpack_key_lists(KeyLists, Opts#{root_keys := active_keys([generate_key()])})

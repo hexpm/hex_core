@@ -271,11 +271,7 @@ update_key_lists(#{repo_root_keys := RootKeys} = Config) when is_list(RootKeys) 
                     undefined -> none;
                     KeyLists -> KeyLists
                 end,
-            Opts = #{
-                root_keys => root_keys(RootKeys),
-                min_version => maps:get(repo_min_key_list_version, Config, 0)
-            },
-            hex_registry:update_key_lists(Fetched, Stored, Opts);
+            hex_registry:update_key_lists(Fetched, Stored, key_lists_opts(RootKeys, Config));
         {error, _} = Error ->
             Error
     end.
@@ -425,8 +421,7 @@ decode(Signed, Resource, Decoder, Config) ->
 verify_with_key_lists(Signed, Resource, RootKeys, Config) ->
     case maps:get(repo_key_lists, Config, undefined) of
         #{intermediate := _, signing := _} = KeyLists ->
-            Opts = #{root_keys => root_keys(RootKeys)},
-            case hex_registry:unpack_key_lists(KeyLists, Opts) of
+            case hex_registry:unpack_key_lists(KeyLists, key_lists_opts(RootKeys, Config)) of
                 {ok, #{signing_keys := SigningKeys}} ->
                     case hex_registry:decode_and_verify_signatures(Signed, Resource, SigningKeys) of
                         {ok, Payload} -> {ok, Payload};
@@ -438,6 +433,13 @@ verify_with_key_lists(Signed, Resource, RootKeys, Config) ->
         undefined ->
             {error, untrusted_signature}
     end.
+
+%% @private
+key_lists_opts(RootKeys, Config) ->
+    #{
+        root_keys => root_keys(RootKeys),
+        min_version => maps:get(repo_min_key_list_version, Config, 0)
+    }.
 
 %% @private
 root_keys(RootKeys) ->

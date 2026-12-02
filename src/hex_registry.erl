@@ -387,16 +387,19 @@ update_key_lists(
 %% both lists decoded.
 %%
 %% `KeyLists' holds the files `keys/intermediate' and `keys/signing' as
-%% {@link update_key_lists/3} returned them. Takes the options `root_keys'
-%% and `now' of that function.
+%% {@link update_key_lists/3} returned them. Takes the options of that
+%% function. An intermediate key list with a version below `min_version'
+%% returns `{error, key_list_rollback}'.
 -spec unpack_key_lists(key_lists(), key_lists_opts()) ->
     {ok, #{intermediate_keys := map(), signing_keys := map()}}
-    | {error, untrusted_key_list | key_list_expired}.
+    | {error, untrusted_key_list | key_list_rollback | key_list_expired}.
 unpack_key_lists(#{intermediate := _, signing := _} = KeyLists, #{root_keys := RootKeys} = Opts) ->
     Now = maps:get(now, Opts, erlang:system_time(second)),
     try
         Intermediate = decode_key_list(intermediate, KeyLists),
-        #{list := IntermediateList} = Intermediate,
+        #{list := #{version := Version} = IntermediateList} = Intermediate,
+        Version < maps:get(min_version, Opts, 0) andalso
+            throw({key_list_error, key_list_rollback}),
         verify_key_list(
             intermediate_keys, Intermediate, trusted_root_keys(RootKeys, IntermediateList), Now
         ),
