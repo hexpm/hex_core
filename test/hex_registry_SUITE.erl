@@ -1310,9 +1310,7 @@ p384_test(_Config) ->
     #{payload := Payload, signatures := [#{signature := Signature} | _]} =
         hex_pb_signed:decode_msg(zlib:gunzip(maps:get(intermediate, Signed)), 'SignedKeys'),
     Message = <<"hex-registry-intermediate-keys\n", Payload/binary>>,
-    {_, PublicKey} = {
-        #'ECPoint'{}, public_key:pem_entry_decode({'SubjectPublicKeyInfo', RootDer, not_encrypted})
-    },
+    PublicKey = public_key:pem_entry_decode({'SubjectPublicKeyInfo', RootDer, not_encrypted}),
     ?assert(public_key:verify(Message, sha384, Signature, PublicKey)),
     ?assertNot(public_key:verify(Message, sha256, Signature, PublicKey)),
 
