@@ -54,6 +54,11 @@
 %%   returned, a map with the keys `intermediate' and `signing'. The caller
 %%   stores them between calls (default: `undefined').
 %%
+%% * `repo_payload_hash' - The payload hash of the cached resource that
+%%   `http_etag' is for, as a `200' response of a repository with root keys
+%%   gave it in the `x-hex-payload-hash' entry of its headers. The freshness
+%%   header of a `304' response is checked against it (default: `undefined').
+%%
 %% * `repo_min_key_list_version' - The lowest version of the intermediate key
 %%   list that is accepted, from the repository and in `repo_key_lists'
 %%   (default: `0').
@@ -137,6 +142,7 @@
     repo_root_keys => [binary()] | undefined,
     repo_key_lists => #{intermediate := binary(), signing := binary()} | undefined,
     repo_min_key_list_version => non_neg_integer(),
+    repo_payload_hash => binary() | undefined,
     repo_url => binary(),
     repo_organization => binary() | undefined,
     repo_verify => boolean(),
@@ -174,6 +180,7 @@ default_config() ->
         repo_root_keys => undefined,
         repo_key_lists => undefined,
         repo_min_key_list_version => 0,
+        repo_payload_hash => undefined,
         repo_url => <<"https://repo.hex.pm">>,
         repo_organization => undefined,
         repo_verify => true,

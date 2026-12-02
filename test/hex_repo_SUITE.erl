@@ -36,6 +36,7 @@ all() ->
         update_key_lists_test,
         root_keys_test,
         root_keys_organization_test,
+        freshness_test,
         repo_org_not_set,
         fingerprint_test,
         fingerprint_equal_test,
@@ -367,6 +368,91 @@ root_keys_organization_test(_Config) ->
     ),
     ok.
 
+freshness_test(_Config) ->
+    Keys = root_keys_fixture(1),
+    Freshness = public_key:generate_key({namedCurve, secp256r1}),
+    #{root_pem := RootPem, signing := Signing, key_lists := KeyLists} =
+        root_keys_fixture(1, Keys#{freshness => Freshness}),
+    Names = #{repository => <<"hexpm">>, packages => [#{name => <<"ecto">>}]},
+    Payload = hex_registry:encode_names(Names),
+    Hash = crypto:hash(sha256, Payload),
+    HexHash = string:lowercase(binary:encode_hex(Hash)),
+    Body = hex_registry:build_names(Names, none, [Signing]),
+    Now = erlang:system_time(second),
+    Header = hex_registry:build_freshness(Hash, Now + 3600, [Freshness]),
+    Config = fun(Headers) ->
+        (fixtures_config(#{
+            <<"https://repo.test/names">> => fun
+                (#{<<"if-none-match">> := _}) -> {ok, {304, Headers, <<>>}};
+                (_) -> {ok, {200, Headers, Body}}
+            end
+        }))#{
+            repo_root_keys => [RootPem], repo_key_lists => KeyLists
+        }
+    end,
+    Fresh = Config(#{<<"x-hex-freshness">> => Header, <<"etag">> => <<"\"a\"">>}),
+
+    %% A 200 gives the payload hash to keep with the cached entry
+    {ok, {200, Headers, #{packages := [_]}}} = hex_repo:get_names(Fresh),
+    ?assertEqual(HexHash, maps:get(<<"x-hex-payload-hash">>, Headers)),
+    ?assertEqual(<<"\"a\"">>, maps:get(<<"etag">>, Headers)),
+
+    %% A 304 is checked against the hash of the cached entry
+    Cached = Fresh#{http_etag => <<"\"a\"">>, repo_payload_hash => HexHash},
+    ?assertMatch({ok, {304, _, _}}, hex_repo:get_names(Cached)),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_repo:get_names(Fresh#{http_etag => <<"\"a\"">>})
+    ),
+    OtherHash = string:lowercase(binary:encode_hex(crypto:hash(sha256, <<"other">>))),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_repo:get_names(Cached#{repo_payload_hash => OtherHash})
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_repo:get_names(Cached#{repo_payload_hash => <<"not a hash">>})
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_repo:get_names(maps:remove(repo_key_lists, Cached))
+    ),
+
+    %% Responses without the header, with an expired one and with one for
+    %% another payload
+    Missing = Config(#{}),
+    ?assertEqual({error, untrusted_freshness}, hex_repo:get_names(Missing)),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_repo:get_names(Missing#{http_etag => <<"\"a\"">>, repo_payload_hash => HexHash})
+    ),
+    Expired = Config(#{
+        <<"x-hex-freshness">> => hex_registry:build_freshness(Hash, Now - 10, [Freshness])
+    }),
+    ?assertEqual({error, {freshness_expired, Now - 10}}, hex_repo:get_names(Expired)),
+    Other = Config(#{
+        <<"x-hex-freshness">> => hex_registry:build_freshness(
+            crypto:hash(sha256, <<"other">>), Now + 3600, [Freshness]
+        )
+    }),
+    ?assertEqual({error, untrusted_freshness}, hex_repo:get_names(Other)),
+
+    %% A signing key list without freshness keys needs no header, and the
+    %% check is skipped without verification and without root keys
+    #{key_lists := NoFreshness} = root_keys_fixture(1, Keys),
+    ?assertMatch(
+        {ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}},
+        hex_repo:get_names(Missing#{repo_key_lists => NoFreshness})
+    ),
+    ?assertMatch(
+        {ok, {304, _, _}},
+        hex_repo:get_names(Missing#{repo_key_lists => NoFreshness, http_etag => <<"\"a\"">>})
+    ),
+    {ok, {200, Unverified, _}} = hex_repo:get_names(Missing#{repo_verify => false}),
+    ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, Unverified)),
+    ?assertMatch(
+        {ok, {304, _, _}},
+        hex_repo:get_names(Missing#{repo_verify => false, http_etag => <<"\"a\"">>})
+    ),
+    ok.
+
 repo_org_not_set(_Config) ->
     Config = maps:remove(repo_organization, ?CONFIG),
     {ok, {200, _, #{repository := <<"hexpm">>, releases := Releases}}} = hex_repo:get_package(
@@ -466,7 +552,12 @@ root_keys_fixture(
             [Root]
         ),
         signing => hex_registry:build_signing_keys(
-            #{version => Version, expires_at => ExpiresAt, signing_keys => [Active(Signing)]},
+            #{
+                version => Version,
+                expires_at => ExpiresAt,
+                signing_keys => [Active(Signing)],
+                freshness_keys => [Active(Key) || Key <- maps:values(maps:with([freshness], Keys))]
+            },
             [Intermediate]
         )
     },

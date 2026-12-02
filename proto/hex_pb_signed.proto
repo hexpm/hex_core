@@ -31,6 +31,9 @@ message SigningKeys {
   // Unix time in seconds after which clients reject the list
   required int64 expires_at = 2;
   repeated Key signing_keys = 3;
+  // Keys that sign the freshness header. Clients skip the freshness
+  // check for a repository without any.
+  repeated Key freshness_keys = 4;
 }
 
 message IntermediateKeys {
@@ -53,6 +56,16 @@ message Key {
   // Unix time in seconds when a KEY_RETIRING root key stops signing
   // lists. Shown in the client's warning, not enforced by clients.
   optional int64 retires_at = 4;
+}
+
+// Value of the x-hex-freshness response header, base64-encoded
+message Freshness {
+  // Unix time in seconds after which clients reject the response
+  required int64 expires_at = 1;
+  // SHA-256 of Signed.payload of the file in the response
+  required bytes payload_hash = 2;
+  // By freshness keys listed in the signing key list
+  repeated Signature signatures = 3;
 }
 
 enum KeyAlgorithm {
