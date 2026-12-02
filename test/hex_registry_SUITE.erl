@@ -1329,6 +1329,23 @@ root_threshold_test(_Config) ->
         hex_registry:unpack_key_lists(Lists(2, Revoking, [A, B]), Opts)
     ),
 
+    %% A threshold that would accept a list without a root signature
+    lists:foreach(
+        fun(Bad) ->
+            ?assertError(
+                {bad_root_threshold, Bad},
+                hex_registry:update_key_lists(Lists(1, All, [A, B]), none, Opts#{
+                    root_threshold := Bad
+                })
+            ),
+            ?assertError(
+                {bad_root_threshold, Bad},
+                hex_registry:unpack_key_lists(Lists(1, All, [A, B]), Opts#{root_threshold := Bad})
+            )
+        end,
+        [0, -1, 1.5, undefined]
+    ),
+
     %% More signatures than trusted root keys can give
     ?assertEqual(
         {error, untrusted_key_list},
