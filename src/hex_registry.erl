@@ -29,7 +29,8 @@
     encode_intermediate_keys/1,
     decode_intermediate_keys/1,
     build_intermediate_keys/2,
-    unpack_intermediate_keys/2,
+    unpack_intermediate_keys/3,
+    trusted_root_keys/2,
     sign_protobuf/2,
     sign_protobuf/4,
     sign_keys/3,
@@ -248,15 +249,42 @@ build_intermediate_keys(IntermediateKeys, RootKeys) ->
 
 %% @doc
 %% Unpacks intermediate key list and verifies that it's signed by one of
-%% the given root keys.
+%% the trusted root keys.
 %%
-%% The status of the root keys isn't checked.
--spec unpack_intermediate_keys(binary(), [key()]) -> {ok, map()} | {error, term()}.
-unpack_intermediate_keys(Payload, RootKeys) ->
+%% `StoredIntermediateKeys' is the decoded intermediate key list that the
+%% client stored, or `none'. See `trusted_root_keys/2'.
+-spec unpack_intermediate_keys(binary(), [key()], map() | none) ->
+    {ok, map()} | {error, term()}.
+unpack_intermediate_keys(Payload, ConfiguredRootKeys, StoredIntermediateKeys) ->
+    RootKeys = trusted_root_keys(ConfiguredRootKeys, StoredIntermediateKeys),
     case gunzip_and_verify_keys(Payload, intermediate_keys, RootKeys) of
         {ok, IntermediateKeys} -> {ok, decode_intermediate_keys(IntermediateKeys)};
         Other -> Other
     end.
+
+%% @doc
+%% Returns the configured root keys that the stored intermediate key list
+%% doesn't revoke.
+%%
+%% The `status' of a configured root key isn't used. A configured root key
+%% isn't trusted if `root_keys' of the stored list has an entry with the same
+%% `public_key' and a status other than `KEY_ACTIVE' or `KEY_RETIRING'. That
+%% includes an absent status and a status that the client doesn't know. A
+%% configured root key without an entry in `root_keys' is trusted.
+%%
+%% With `none', all configured root keys are trusted.
+-spec trusted_root_keys([key()], map() | none) -> [key()].
+trusted_root_keys(ConfiguredRootKeys, none) ->
+    ConfiguredRootKeys;
+trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
+    Revoked = [
+        PublicKey
+     || #{public_key := PublicKey} = Key <- StoredRootKeys, not usable_root_key(Key)
+    ],
+    [
+        Key
+     || #{public_key := PublicKey} = Key <- ConfiguredRootKeys, not lists:member(PublicKey, Revoked)
+    ].
 
 %% @private
 encode_intermediate_keys(IntermediateKeys) ->
@@ -448,6 +476,13 @@ decode_and_verify(MessageName, Binary, Prefix, Keys) ->
 %% @private
 usable_keys(Keys) ->
     [Key || #{status := 'KEY_ACTIVE'} = Key <- Keys].
+
+%% @private
+%% `KEY_RETIRING' is usable for root keys only, so this differs from
+%% `usable_keys/1'.
+usable_root_key(#{status := 'KEY_ACTIVE'}) -> true;
+usable_root_key(#{status := 'KEY_RETIRING'}) -> true;
+usable_root_key(_Key) -> false.
 
 %% @private
 signed_by(Message, Signatures, Keys) ->
