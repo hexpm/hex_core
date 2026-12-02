@@ -58,16 +58,6 @@ message Key {
   optional int64 retires_at = 4;
 }
 
-// Value of the x-hex-freshness response header, base64-encoded
-message Freshness {
-  // Unix time in seconds after which clients reject the response
-  required int64 expires_at = 1;
-  // SHA-256 of Signed.payload of the file in the response
-  required bytes payload_hash = 2;
-  // By freshness keys listed in the signing key list
-  repeated Signature signatures = 3;
-}
-
 enum KeyAlgorithm {
   // Clients skip the key
   KEY_ALGORITHM_UNSPECIFIED = 0;
