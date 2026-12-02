@@ -447,6 +447,11 @@ freshness_test(_Config) ->
     ),
     {ok, {200, Unverified, _}} = hex_repo:get_names(Missing#{repo_verify => false}),
     ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, Unverified)),
+    %% A payload hash that the repository sends is dropped
+    Sent = Config(#{<<"x-hex-freshness">> => Header, <<"x-hex-payload-hash">> => OtherHash}),
+    {ok, {200, FromServer, _}} = hex_repo:get_names(Sent#{repo_verify => false}),
+    ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, FromServer)),
+    ?assertMatch({ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}}, hex_repo:get_names(Sent)),
     ?assertMatch(
         {ok, {304, _, _}},
         hex_repo:get_names(Missing#{repo_verify => false, http_etag => <<"\"a\"">>})

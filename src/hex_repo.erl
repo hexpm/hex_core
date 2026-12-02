@@ -353,7 +353,9 @@ get_protobuf(Config, Resource, Segments, Decoder) ->
         {ok, {200, RespHeaders, Compressed}} ->
             case hex_registry:gunzip(Compressed, registry_max_uncompressed_size(Config)) of
                 {ok, Signed} ->
-                    case decode(Signed, Resource, RespHeaders, Decoder, Config) of
+                    %% The payload hash is only ever the one computed here
+                    RespHeaders0 = maps:remove(?PAYLOAD_HASH_HEADER, RespHeaders),
+                    case decode(Signed, Resource, RespHeaders0, Decoder, Config) of
                         {ok, RespHeaders1, Decoded} ->
                             {ok, {200, RespHeaders1, Decoded}};
                         {error, _} = Error ->
