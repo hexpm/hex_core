@@ -28,6 +28,7 @@ all() ->
         update_key_lists_revoked_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
+        root_threshold_test,
         freshness_test,
         freshness_vector_test,
         sign_fun_test,
@@ -1236,6 +1237,102 @@ unpack_key_lists_test(_Config) ->
     ?assertEqual(
         {error, untrusted_key_list},
         hex_registry:unpack_key_lists(KeyLists#{intermediate := SelfRevoked}, Opts)
+    ),
+    ok.
+
+root_threshold_test(_Config) ->
+    A = generate_key(),
+    B = generate_key(),
+    C = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    [KeyA, KeyB, KeyC] = active_keys([A, B, C]),
+    Opts = #{root_keys => [KeyA, KeyB, KeyC], root_threshold => 2, now => 1000},
+    #{signing := SigningFile} = key_lists(1, [A], [Intermediate], [Signing]),
+    Lists = fun(Version, RootKeys, Signers) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => Version,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                Signers
+            ),
+            signing => SigningFile
+        }
+    end,
+    All = [KeyA, KeyB, KeyC],
+
+    %% Any two of the three root keys
+    lists:foreach(
+        fun(Signers) ->
+            Signed = Lists(1, All, Signers),
+            ?assertMatch({ok, Signed, _}, hex_registry:update_key_lists(Signed, none, Opts)),
+            ?assertMatch({ok, _}, hex_registry:unpack_key_lists(Signed, Opts))
+        end,
+        [[A, B], [B, C], [C, A], [A, B, C]]
+    ),
+
+    %% One root key, the same root key twice, and a second key that isn't a
+    %% root key
+    lists:foreach(
+        fun(Signers) ->
+            Signed = Lists(1, All, Signers),
+            ?assertEqual(
+                {error, untrusted_key_list}, hex_registry:update_key_lists(Signed, none, Opts)
+            ),
+            ?assertEqual({error, untrusted_key_list}, hex_registry:unpack_key_lists(Signed, Opts))
+        end,
+        [[A], [A, A], [A, generate_key()], [A, Intermediate]]
+    ),
+
+    %% A root key that is configured twice counts once
+    Twice = Opts#{root_keys := [KeyA, KeyA, KeyB]},
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(1, All, [A]), none, Twice)
+    ),
+
+    %% One signature is enough without a threshold, and with a threshold of 1
+    OneSigner = Lists(1, All, [C]),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(OneSigner, none, maps:remove(root_threshold, Opts))
+    ),
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(OneSigner, none, Opts#{root_threshold := 1})
+    ),
+
+    %% A root key that the stored list revokes doesn't count, so the two
+    %% that are left both have to sign
+    Revoking = [KeyA#{status := 'KEY_REVOKED'}, KeyB, KeyC],
+    Stored = Lists(2, Revoking, [B, C]),
+    ?assertMatch(
+        {ok, Stored, _}, hex_registry:update_key_lists(Stored, Lists(1, All, [A, B]), Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, Revoking, [A, B]), Stored, Opts)
+    ),
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(3, Revoking, [B, C]), Stored, Opts)
+    ),
+    %% A list that revokes one of its two signers
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(2, Revoking, [A, B]), Lists(1, All, [A, B]), Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(Lists(2, Revoking, [A, B]), Opts)
+    ),
+
+    %% More signatures than trusted root keys can give
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(1, All, [A, B, C]), none, Opts#{root_threshold := 4})
     ),
     ok.
 

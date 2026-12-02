@@ -235,6 +235,10 @@ update_key_lists_test(_Config) ->
         {error, untrusted_key_list},
         hex_repo:update_key_lists(Config#{repo_root_keys => [OtherRootPem]})
     ),
+    %% One root key signed the lists
+    Threshold = Config#{repo_root_keys => [RootPem, OtherRootPem], repo_root_threshold => 2},
+    ?assertEqual({error, untrusted_key_list}, hex_repo:update_key_lists(Threshold)),
+    ?assertMatch({ok, V2, _}, hex_repo:update_key_lists(Threshold#{repo_root_threshold => 1})),
     ?assertEqual(
         {error, key_list_unavailable},
         hex_repo:update_key_lists((fixtures_config(#{}))#{repo_root_keys => [RootPem]})
@@ -286,6 +290,11 @@ root_keys_test(_Config) ->
     ),
     ?assertEqual(
         {error, untrusted_signature}, hex_repo:get_names(Config#{repo_key_lists => undefined})
+    ),
+
+    %% Stored key lists that fewer root keys signed than the client requires
+    ?assertEqual(
+        {error, untrusted_signature}, hex_repo:get_names(Config#{repo_root_threshold => 2})
     ),
 
     %% Stored key lists below the lowest version the client accepts

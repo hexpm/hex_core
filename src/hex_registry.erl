@@ -64,7 +64,10 @@
 -type key_list() :: intermediate_keys | signing_keys.
 -type key_lists() :: #{intermediate := binary(), signing := binary()}.
 -type key_lists_opts() :: #{
-    root_keys := [key()], min_version => non_neg_integer(), now => integer()
+    root_keys := [key()],
+    root_threshold => pos_integer(),
+    min_version => non_neg_integer(),
+    now => integer()
 }.
 -type key_list_error() ::
     untrusted_key_list
@@ -334,6 +337,8 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %% Options:
 %%
 %%   * `root_keys' - the root keys the client is configured with
+%%   * `root_threshold' - how many different trusted root keys have to sign
+%%     the intermediate key list (default: `1')
 %%   * `min_version' - the lowest version of the intermediate key list that
 %%     the client accepts (default: `0')
 %%   * `now' - Unix time in seconds (default: the system time)
@@ -352,7 +357,7 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %% Errors:
 %%
 %%   * `untrusted_key_list' - a list isn't signed by the keys trusted for
-%%     it, or can't be decoded
+%%     it, or by too few root keys, or can't be decoded
 %%   * `key_list_rollback' - a list has a lower version than the stored one,
 %%     or than `min_version'
 %%   * `key_list_conflict' - a list has the version of the stored one and
@@ -374,7 +379,10 @@ update_key_lists(
     Now = maps:get(now, Opts, erlang:system_time(second)),
     Stored = stored_key_lists(Stored0, MinVersion),
     try
-        Intermediate = newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now),
+        Threshold = maps:get(root_threshold, Opts, 1),
+        Intermediate = newest_intermediate_keys(
+            Fetched, Stored, RootKeys, Threshold, MinVersion, Now
+        ),
         Signing = newest_signing_keys(Fetched, Stored, Intermediate, Now),
         Info = maps:merge(
             #{revoked => revoked(Stored, Intermediate, Signing)},
@@ -404,12 +412,16 @@ unpack_key_lists(#{intermediate := _, signing := _} = KeyLists, #{root_keys := R
         Version < maps:get(min_version, Opts, 0) andalso
             throw({key_list_error, key_list_rollback}),
         verify_key_list(
-            intermediate_keys, Intermediate, trusted_root_keys(RootKeys, IntermediateList), Now
+            intermediate_keys,
+            Intermediate,
+            trusted_root_keys(RootKeys, IntermediateList),
+            maps:get(root_threshold, Opts, 1),
+            Now
         ),
         Signing = decode_key_list(signing, KeyLists),
         #{list := SigningList} = Signing,
         IntermediateKeys = usable_keys(maps:get(intermediate_keys, IntermediateList, [])),
-        verify_key_list(signing_keys, Signing, IntermediateKeys, Now),
+        verify_key_list(signing_keys, Signing, IntermediateKeys, 1, Now),
         {ok, #{intermediate_keys => IntermediateList, signing_keys => SigningList}}
     catch
         throw:{key_list_error, Reason} -> {error, Reason}
@@ -745,7 +757,7 @@ stored_key_lists(#{intermediate := _, signing := _} = Stored, MinVersion) ->
 %% The list has to verify with the root keys that the stored list trusts and
 %% with the ones that it trusts itself, which is what unpack_key_lists/2
 %% checks once the list is stored.
-newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now) ->
+newest_intermediate_keys(Fetched, Stored, RootKeys, Threshold, MinVersion, Now) ->
     #{payload := Payload, list := #{version := Version} = List} =
         Intermediate = decode_key_list(intermediate, Fetched),
     case Stored of
@@ -762,7 +774,7 @@ newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now) ->
                 throw({key_list_error, key_list_conflict})
     end,
     Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
-    verify_key_list(intermediate_keys, Intermediate, Trusted, Now),
+    verify_key_list(intermediate_keys, Intermediate, Trusted, Threshold, Now),
     List.
 
 %% @private
@@ -796,10 +808,25 @@ newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
     List.
 
 %% @private
-verify_key_list(KeyList, #{list := #{expires_at := ExpiresAt}} = Decoded, Keys, Now) ->
-    signed_key_list(KeyList, Decoded, Keys) orelse throw({key_list_error, untrusted_key_list}),
+verify_key_list(KeyList, #{list := #{expires_at := ExpiresAt}} = Decoded, Keys, Threshold, Now) ->
+    signers(KeyList, Decoded, Keys) >= Threshold orelse
+        throw({key_list_error, untrusted_key_list}),
     ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
     ok.
+
+%% @private
+%% How many different keys of `Keys' signed the list
+signers(KeyList, #{payload := Payload, signatures := Signatures}, Keys) ->
+    Prefix = prefix(KeyList),
+    Message = <<Prefix/binary, Payload/binary>>,
+    PublicKeys = lists:usort([PublicKey || #{public_key := PublicKey} <- Keys]),
+    length([
+        PublicKey
+     || PublicKey <- PublicKeys,
+        signed_by(
+            Message, Signatures, [Key || #{public_key := Other} = Key <- Keys, Other =:= PublicKey]
+        )
+    ]).
 
 %% @private
 signed_key_list(KeyList, #{payload := Payload, signatures := Signatures}, Keys) ->

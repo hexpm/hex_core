@@ -59,6 +59,9 @@
 %%   gave it in the `x-hex-payload-hash' entry of its headers. The freshness
 %%   header of a `304' response is checked against it (default: `undefined').
 %%
+%% * `repo_root_threshold' - How many different root keys of `repo_root_keys'
+%%   have to sign the intermediate key list (default: `1').
+%%
 %% * `repo_min_key_list_version' - The lowest version of the intermediate key
 %%   list that is accepted, from the repository and in `repo_key_lists'
 %%   (default: `0').
@@ -141,6 +144,7 @@
     repo_public_key => binary(),
     repo_root_keys => [binary()] | undefined,
     repo_key_lists => #{intermediate := binary(), signing := binary()} | undefined,
+    repo_root_threshold => pos_integer(),
     repo_min_key_list_version => non_neg_integer(),
     repo_payload_hash => binary() | undefined,
     repo_url => binary(),
@@ -179,6 +183,7 @@ default_config() ->
         repo_public_key => ?HEXPM_PUBLIC_KEY,
         repo_root_keys => undefined,
         repo_key_lists => undefined,
+        repo_root_threshold => 1,
         repo_min_key_list_version => 0,
         repo_payload_hash => undefined,
         repo_url => <<"https://repo.hex.pm">>,
