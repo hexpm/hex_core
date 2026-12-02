@@ -11,8 +11,13 @@
 %% API functions
 %%====================================================================
 
-request(Method, URI, Headers, Body, _Options) when is_binary(URI) and is_map(Headers) ->
-    fixture(Method, URI, Headers, Body).
+%% A test can give responses of its own in the adapter config, as a map from
+%% URI to a fun that takes the request headers.
+request(Method, URI, Headers, Body, Options) when is_binary(URI) and is_map(Headers) ->
+    case maps:find(URI, maps:get(fixtures, Options, #{})) of
+        {ok, Fixture} when Method =:= get -> Fixture(Headers);
+        _ -> fixture(Method, URI, Headers, Body)
+    end.
 
 request_to_file(Method, URI, Headers, Body, Filename, Options) ->
     case request(Method, URI, Headers, Body, Options) of

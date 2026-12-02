@@ -33,6 +33,10 @@ all() ->
         get_docs_to_file_test,
         get_hex_installs_test,
         get_public_key_test,
+        get_key_lists_test,
+        update_key_lists_test,
+        root_keys_test,
+        root_keys_organization_test,
         repo_org_not_set,
         fingerprint_test,
         fingerprint_equal_test,
@@ -206,6 +210,168 @@ get_public_key_test(_Config) ->
     ),
     ok.
 
+get_key_lists_test(_Config) ->
+    Fixtures = #{
+        <<"https://repo.test/keys/intermediate">> => fun(_) -> {ok, {200, #{}, <<"i">>}} end,
+        <<"https://repo.test/keys/signing">> => fun(_) -> {ok, {200, #{}, <<"s">>}} end
+    },
+    Config = fixtures_config(Fixtures),
+    ?assertEqual(
+        {ok, #{intermediate => <<"i">>, signing => <<"s">>}}, hex_repo:get_key_lists(Config)
+    ),
+
+    %% The lists of an organization repository are the ones of its repository,
+    %% fetched without the repository key and without an ETag
+    NoCredentials = fun(Body) ->
+        fun(Headers) ->
+            ?assertEqual(#{}, maps:with([<<"authorization">>, <<"if-none-match">>], Headers)),
+            {ok, {200, #{}, Body}}
+        end
+    end,
+    OrgConfig = (fixtures_config(#{
+        <<"https://repo.test/keys/intermediate">> => NoCredentials(<<"i">>),
+        <<"https://repo.test/keys/signing">> => NoCredentials(<<"s">>)
+    }))#{
+        repo_organization => <<"myorg">>, repo_key => <<"key">>, http_etag => <<"\"etag\"">>
+    },
+    ?assertEqual(
+        {ok, #{intermediate => <<"i">>, signing => <<"s">>}}, hex_repo:get_key_lists(OrgConfig)
+    ),
+
+    Missing = fixtures_config(Fixtures#{
+        <<"https://repo.test/keys/signing">> => fun(_) -> {ok, {404, #{}, <<>>}} end
+    }),
+    ?assertEqual({error, key_list_unavailable}, hex_repo:get_key_lists(Missing)),
+    Unreachable = fixtures_config(Fixtures#{
+        <<"https://repo.test/keys/intermediate">> => fun(_) -> {error, timeout} end
+    }),
+    ?assertEqual({error, key_list_unavailable}, hex_repo:get_key_lists(Unreachable)),
+    ok.
+
+update_key_lists_test(_Config) ->
+    #{root_pem := RootPem, key_lists := V1} = Keys = root_keys_fixture(1),
+    #{key_lists := V2} = root_keys_fixture(2, Keys),
+    Config = (key_lists_config(V2))#{repo_root_keys => [RootPem]},
+
+    ?assertMatch(
+        {ok, V2, #{revoked := false, root_keys_retiring := false}},
+        hex_repo:update_key_lists(Config)
+    ),
+    ?assertMatch({ok, V2, _}, hex_repo:update_key_lists(Config#{repo_key_lists => V1})),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_repo:update_key_lists((key_lists_config(V1))#{
+            repo_root_keys => [RootPem], repo_key_lists => V2
+        })
+    ),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_repo:update_key_lists(Config#{repo_min_key_list_version => 3})
+    ),
+    #{root_pem := OtherRootPem} = root_keys_fixture(1),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_repo:update_key_lists(Config#{repo_root_keys => [OtherRootPem]})
+    ),
+    ?assertEqual(
+        {error, key_list_unavailable},
+        hex_repo:update_key_lists((fixtures_config(#{}))#{repo_root_keys => [RootPem]})
+    ),
+    ?assertError(
+        {bad_root_key, <<"not a key">>},
+        hex_repo:update_key_lists(Config#{repo_root_keys => [<<"not a key">>]})
+    ),
+    ok.
+
+root_keys_test(_Config) ->
+    #{root_pem := RootPem, signing := Signing, key_lists := KeyLists} = root_keys_fixture(1),
+    Names = #{repository => <<"hexpm">>, packages => [#{name => <<"ecto">>}]},
+    Package = #{repository => <<"hexpm">>, name => <<"ecto">>, releases => []},
+    RSAKey = ct:get_config({ssl_certs, test_priv}),
+    Fixtures = fun(SigningKeys) ->
+        #{
+            <<"https://repo.test/names">> => fun(_) ->
+                {ok, {200, #{}, hex_registry:build_names(Names, RSAKey, SigningKeys)}}
+            end,
+            <<"https://repo.test/packages/ecto">> => fun(_) ->
+                {ok, {200, #{}, hex_registry:build_package(Package, RSAKey, SigningKeys)}}
+            end
+        }
+    end,
+    Config = (fixtures_config(Fixtures([Signing])))#{
+        repo_root_keys => [RootPem], repo_key_lists => KeyLists
+    },
+
+    ?assertMatch(
+        {ok, {200, _, #{packages := [#{name := <<"ecto">>}]}}}, hex_repo:get_names(Config)
+    ),
+    ?assertMatch(
+        {ok, {200, _, #{name := <<"ecto">>}}}, hex_repo:get_package(Config, <<"ecto">>)
+    ),
+
+    %% Without stored key lists
+    ?assertEqual(
+        {error, untrusted_signature}, hex_repo:get_names(maps:remove(repo_key_lists, Config))
+    ),
+    ?assertEqual(
+        {error, untrusted_signature}, hex_repo:get_names(Config#{repo_key_lists => undefined})
+    ),
+
+    %% Key lists that another root key signed
+    #{key_lists := OtherKeyLists} = root_keys_fixture(1),
+    ?assertEqual(
+        {error, untrusted_signature}, hex_repo:get_names(Config#{repo_key_lists => OtherKeyLists})
+    ),
+
+    %% A resource with only the RSA signature, and one by a key that the
+    %% signing key list doesn't name
+    Unsigned = (fixtures_config(Fixtures([])))#{
+        repo_root_keys => [RootPem], repo_key_lists => KeyLists
+    },
+    ?assertEqual({error, untrusted_signature}, hex_repo:get_names(Unsigned)),
+    ?assertEqual({error, untrusted_signature}, hex_repo:get_package(Unsigned, <<"ecto">>)),
+    OtherKey = (fixtures_config(Fixtures([public_key:generate_key({namedCurve, secp256r1})])))#{
+        repo_root_keys => [RootPem], repo_key_lists => KeyLists
+    },
+    ?assertEqual({error, untrusted_signature}, hex_repo:get_names(OtherKey)),
+
+    %% The names resource served as the versions resource
+    Swapped = (fixtures_config(#{
+        <<"https://repo.test/versions">> => maps:get(
+            <<"https://repo.test/names">>, Fixtures([Signing])
+        )
+    }))#{
+        repo_root_keys => [RootPem], repo_key_lists => KeyLists
+    },
+    ?assertEqual({error, untrusted_signature}, hex_repo:get_versions(Swapped)),
+
+    %% Without root keys the RSA signature is verified as before, and
+    %% repo_verify => false skips both
+    ?assertMatch(
+        {ok, {200, _, _}},
+        hex_repo:get_names(maps:without([repo_root_keys, repo_key_lists], Config))
+    ),
+    ?assertMatch({ok, {200, _, _}}, hex_repo:get_names(Unsigned#{repo_verify => false})),
+    ok.
+
+root_keys_organization_test(_Config) ->
+    #{root_pem := RootPem, signing := Signing, key_lists := KeyLists} = root_keys_fixture(1),
+    Policy = #{repository => <<"myorg">>, name => <<"strict">>, visibility => 'VISIBILITY_PUBLIC'},
+    Config = (key_lists_config(KeyLists, #{
+        <<"https://repo.test/repos/myorg/policies/strict">> => fun(_) ->
+            {ok, {200, #{}, hex_registry:build_policy(Policy, none, [Signing])}}
+        end
+    }))#{
+        repo_root_keys => [RootPem], repo_organization => <<"myorg">>
+    },
+
+    {ok, Updated, _} = hex_repo:update_key_lists(Config),
+    ?assertMatch(
+        {ok, {200, _, #{name := <<"strict">>}}},
+        hex_repo:get_policy(Config#{repo_key_lists => Updated}, <<"strict">>)
+    ),
+    ok.
+
 repo_org_not_set(_Config) ->
     Config = maps:remove(repo_organization, ?CONFIG),
     {ok, {200, _, #{repository := <<"hexpm">>, releases := Releases}}} = hex_repo:get_package(
@@ -258,3 +424,58 @@ path_encoding_test(_Config) ->
     {ok, {200, _, Docs}} = hex_repo:get_docs(Config, <<"a/../b">>, <<"1.0.0?x">>),
     {ok, _} = hex_tarball:unpack_docs(Docs, memory),
     ok.
+
+%%====================================================================
+%% Helpers
+%%====================================================================
+
+fixtures_config(Fixtures) ->
+    ?CONFIG#{http_adapter => {hex_http_test, #{fixtures => Fixtures}}}.
+
+key_lists_config(KeyLists) ->
+    key_lists_config(KeyLists, #{}).
+
+key_lists_config(#{intermediate := Intermediate, signing := Signing}, Fixtures) ->
+    fixtures_config(Fixtures#{
+        <<"https://repo.test/keys/intermediate">> => fun(_) -> {ok, {200, #{}, Intermediate}} end,
+        <<"https://repo.test/keys/signing">> => fun(_) -> {ok, {200, #{}, Signing}} end
+    }).
+
+%% A root key, an intermediate key and a signing key, with both key lists at
+%% the given version. The lists expire a day from now.
+root_keys_fixture(Version) ->
+    Generate = fun() -> public_key:generate_key({namedCurve, secp256r1}) end,
+    root_keys_fixture(Version, #{
+        root => Generate(), intermediate => Generate(), signing => Generate()
+    }).
+
+root_keys_fixture(
+    Version, #{root := Root, intermediate := Intermediate, signing := Signing} = Keys
+) ->
+    ExpiresAt = erlang:system_time(second) + 24 * 60 * 60,
+    Active = fun(Key) ->
+        #{
+            algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+            public_key => hex_registry:public_key_der(Key),
+            status => 'KEY_ACTIVE'
+        }
+    end,
+    KeyLists = #{
+        intermediate => hex_registry:build_intermediate_keys(
+            #{
+                version => Version,
+                expires_at => ExpiresAt,
+                intermediate_keys => [Active(Intermediate)],
+                root_keys => [Active(Root)]
+            },
+            [Root]
+        ),
+        signing => hex_registry:build_signing_keys(
+            #{version => Version, expires_at => ExpiresAt, signing_keys => [Active(Signing)]},
+            [Intermediate]
+        )
+    },
+    RootPem = public_key:pem_encode([
+        {'SubjectPublicKeyInfo', hex_registry:public_key_der(Root), not_encrypted}
+    ]),
+    Keys#{root_pem => RootPem, key_lists => KeyLists}.

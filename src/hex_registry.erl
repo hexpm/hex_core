@@ -31,6 +31,8 @@
     build_intermediate_keys/2,
     unpack_intermediate_keys/3,
     trusted_root_keys/2,
+    update_key_lists/3,
+    unpack_key_lists/2,
     sign_protobuf/2,
     sign_protobuf/4,
     sign_keys/3,
@@ -58,6 +60,19 @@
 }.
 -type resource() :: names | versions | package | policy.
 -type key_list() :: intermediate_keys | signing_keys.
+-type key_lists() :: #{intermediate := binary(), signing := binary()}.
+-type key_lists_opts() :: #{
+    root_keys := [key()], min_version => non_neg_integer(), now => integer()
+}.
+-type key_list_error() ::
+    untrusted_key_list
+    | key_list_rollback
+    | key_list_conflict
+    | key_list_expired
+    | key_list_expiry_too_far.
+
+%% A signing key list can expire at most this many seconds from now
+-define(SIGNING_KEYS_MAX_VALIDITY, 60 * 24 * 60 * 60).
 
 %%====================================================================
 %% API functions
@@ -304,6 +319,96 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
      || #{public_key := PublicKey} = Key <- ConfiguredRootKeys, not lists:member(PublicKey, Revoked)
     ].
 
+%% @doc
+%% Checks the key lists that a client fetched against the ones it stored, and
+%% returns the lists to store.
+%%
+%% `Fetched' and `Stored' hold the files `keys/intermediate' and
+%% `keys/signing' as the repository serves them. `Stored' is `none' for a
+%% client without stored lists. Stored lists that can't be decoded, or whose
+%% intermediate key list has a version below `min_version', count as `none'.
+%%
+%% Options:
+%%
+%%   * `root_keys' - the root keys the client is configured with
+%%   * `min_version' - the lowest version of the intermediate key list that
+%%     the client accepts (default: `0')
+%%   * `now' - Unix time in seconds (default: the system time)
+%%
+%% The second map of the result has:
+%%
+%%   * `revoked' - `true' when a key that is usable in the stored lists
+%%     isn't usable in the fetched ones. The client then drops the registry
+%%     files it cached.
+%%   * `root_keys_retiring' - `true' when the fetched intermediate key list
+%%     marks no configured root key `KEY_ACTIVE'. The client then tells the
+%%     user to update it.
+%%   * `retires_at' - the latest `retires_at' of the configured root keys
+%%     that the list marks `KEY_RETIRING', or `undefined'
+%%
+%% Errors:
+%%
+%%   * `untrusted_key_list' - a list isn't signed by the keys trusted for
+%%     it, or can't be decoded
+%%   * `key_list_rollback' - a list has a lower version than the stored one,
+%%     or than `min_version'
+%%   * `key_list_conflict' - a list has the version of the stored one and
+%%     different contents
+%%   * `key_list_expired' - a list is expired
+%%   * `key_list_expiry_too_far' - the signing key list expires more than 60
+%%     days from now
+-spec update_key_lists(key_lists(), key_lists() | none, key_lists_opts()) ->
+    {ok, key_lists(), #{
+        revoked := boolean(),
+        root_keys_retiring := boolean(),
+        retires_at := integer() | undefined
+    }}
+    | {error, key_list_error()}.
+update_key_lists(
+    #{intermediate := _, signing := _} = Fetched, Stored0, #{root_keys := RootKeys} = Opts
+) ->
+    MinVersion = maps:get(min_version, Opts, 0),
+    Now = maps:get(now, Opts, erlang:system_time(second)),
+    Stored = stored_key_lists(Stored0, MinVersion),
+    try
+        Intermediate = newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now),
+        Signing = newest_signing_keys(Fetched, Stored, Intermediate, Now),
+        Info = maps:merge(
+            #{revoked => revoked(Stored, Intermediate, Signing)},
+            root_keys_retiring(RootKeys, Intermediate)
+        ),
+        {ok, maps:with([intermediate, signing], Fetched), Info}
+    catch
+        throw:{key_list_error, Reason} -> {error, Reason}
+    end.
+
+%% @doc
+%% Verifies stored key lists from the configured root keys down, and returns
+%% both lists decoded.
+%%
+%% `KeyLists' holds the files `keys/intermediate' and `keys/signing' as
+%% {@link update_key_lists/3} returned them. Takes the options `root_keys'
+%% and `now' of that function.
+-spec unpack_key_lists(key_lists(), key_lists_opts()) ->
+    {ok, #{intermediate_keys := map(), signing_keys := map()}}
+    | {error, untrusted_key_list | key_list_expired}.
+unpack_key_lists(#{intermediate := _, signing := _} = KeyLists, #{root_keys := RootKeys} = Opts) ->
+    Now = maps:get(now, Opts, erlang:system_time(second)),
+    try
+        Intermediate = decode_key_list(intermediate, KeyLists),
+        #{list := IntermediateList} = Intermediate,
+        verify_key_list(
+            intermediate_keys, Intermediate, trusted_root_keys(RootKeys, IntermediateList), Now
+        ),
+        Signing = decode_key_list(signing, KeyLists),
+        #{list := SigningList} = Signing,
+        IntermediateKeys = usable_keys(maps:get(intermediate_keys, IntermediateList, [])),
+        verify_key_list(signing_keys, Signing, IntermediateKeys, Now),
+        {ok, #{intermediate_keys => IntermediateList, signing_keys => SigningList}}
+    catch
+        throw:{key_list_error, Reason} -> {error, Reason}
+    end.
+
 %% @private
 encode_intermediate_keys(IntermediateKeys) ->
     hex_pb_signed:encode_msg(IntermediateKeys, 'IntermediateKeys').
@@ -450,6 +555,148 @@ gunzip_and_verify_keys(Payload, KeyList, Keys) ->
         {ok, SignedKeys} -> decode_and_verify_signed_keys(SignedKeys, KeyList, Keys);
         {error, _} = Error -> Error
     end.
+
+%% @private
+stored_key_lists(none, _MinVersion) ->
+    none;
+stored_key_lists(#{intermediate := _, signing := _} = Stored, MinVersion) ->
+    try {decode_key_list(intermediate, Stored), decode_key_list(signing, Stored)} of
+        {#{list := #{version := Version}}, _Signing} when Version < MinVersion -> none;
+        {Intermediate, Signing} -> #{intermediate => Intermediate, signing => Signing}
+    catch
+        throw:{key_list_error, _} -> none
+    end.
+
+%% @private
+newest_intermediate_keys(Fetched, Stored, RootKeys, MinVersion, Now) ->
+    #{payload := Payload, list := #{version := Version} = List} =
+        Intermediate = decode_key_list(intermediate, Fetched),
+    case Stored of
+        none ->
+            Version < MinVersion andalso throw({key_list_error, key_list_rollback}),
+            StoredList = none;
+        #{
+            intermediate := #{
+                payload := StoredPayload, list := #{version := StoredVersion} = StoredList
+            }
+        } ->
+            Version < StoredVersion andalso throw({key_list_error, key_list_rollback}),
+            Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
+                throw({key_list_error, key_list_conflict})
+    end,
+    verify_key_list(intermediate_keys, Intermediate, trusted_root_keys(RootKeys, StoredList), Now),
+    List.
+
+%% @private
+%% A stored signing key list only counts for the rollback check when a
+%% usable intermediate key of the fetched intermediate key list signed it.
+newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
+    #{payload := Payload, list := #{version := Version, expires_at := ExpiresAt} = List} =
+        Signing = decode_key_list(signing, Fetched),
+    Keys = usable_keys(maps:get(intermediate_keys, IntermediateList, [])),
+    signed_key_list(signing_keys, Signing, Keys) orelse
+        throw({key_list_error, untrusted_key_list}),
+    case Stored of
+        #{
+            signing := #{payload := StoredPayload, list := #{version := StoredVersion}} =
+                StoredSigning
+        } ->
+            case signed_key_list(signing_keys, StoredSigning, Keys) of
+                true ->
+                    Version < StoredVersion andalso throw({key_list_error, key_list_rollback}),
+                    Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
+                        throw({key_list_error, key_list_conflict});
+                false ->
+                    ok
+            end;
+        none ->
+            ok
+    end,
+    ExpiresAt =< Now andalso throw({key_list_error, key_list_expired}),
+    ExpiresAt > Now + ?SIGNING_KEYS_MAX_VALIDITY andalso
+        throw({key_list_error, key_list_expiry_too_far}),
+    List.
+
+%% @private
+verify_key_list(KeyList, #{list := #{expires_at := ExpiresAt}} = Decoded, Keys, Now) ->
+    signed_key_list(KeyList, Decoded, Keys) orelse throw({key_list_error, untrusted_key_list}),
+    ExpiresAt =< Now andalso throw({key_list_error, key_list_expired}),
+    ok.
+
+%% @private
+signed_key_list(KeyList, #{payload := Payload, signatures := Signatures}, Keys) ->
+    Prefix = prefix(KeyList),
+    signed_by(<<Prefix/binary, Payload/binary>>, Signatures, Keys).
+
+%% @private
+%% A list that can't be decoded gets the same error as one without a valid
+%% signature
+decode_key_list(Name, KeyLists) ->
+    MaxSize = maps:get(registry_max_uncompressed_size, hex_core:default_config()),
+    try
+        {ok, SignedKeys} = gunzip(maps:get(Name, KeyLists), MaxSize),
+        #{payload := Payload, signatures := Signatures} =
+            hex_pb_signed:decode_msg(SignedKeys, 'SignedKeys'),
+        #{version := Version, expires_at := ExpiresAt} =
+            List =
+            case Name of
+                intermediate -> decode_intermediate_keys(Payload);
+                signing -> decode_signing_keys(Payload)
+            end,
+        true = is_integer(Version) andalso is_integer(ExpiresAt),
+        #{payload => Payload, signatures => Signatures, list => List}
+    catch
+        error:_ -> throw({key_list_error, untrusted_key_list})
+    end.
+
+%% @private
+revoked(none, _Intermediate, _Signing) ->
+    false;
+revoked(
+    #{intermediate := #{list := StoredIntermediate}, signing := #{list := StoredSigning}},
+    Intermediate,
+    Signing
+) ->
+    usable_public_keys(StoredIntermediate, StoredSigning) --
+        usable_public_keys(Intermediate, Signing) =/= [].
+
+%% @private
+usable_public_keys(Intermediate, Signing) ->
+    [
+        {root, PublicKey}
+     || #{public_key := PublicKey} = Key <- maps:get(root_keys, Intermediate, []),
+        usable_root_key(Key)
+    ] ++
+        [
+            {intermediate, PublicKey}
+         || #{public_key := PublicKey} <- usable_keys(maps:get(intermediate_keys, Intermediate, []))
+        ] ++
+        [
+            {signing, PublicKey}
+         || #{public_key := PublicKey} <- usable_keys(maps:get(signing_keys, Signing, []))
+        ].
+
+%% @private
+root_keys_retiring(RootKeys, Intermediate) ->
+    Configured = [PublicKey || #{public_key := PublicKey} <- RootKeys],
+    Listed = [
+        Key
+     || #{public_key := PublicKey} = Key <- maps:get(root_keys, Intermediate, []),
+        lists:member(PublicKey, Configured)
+    ],
+    Active = [Key || #{status := 'KEY_ACTIVE'} = Key <- Listed],
+    RetiresAt = [
+        RetiresAt
+     || #{status := 'KEY_RETIRING', retires_at := RetiresAt} <- Listed, is_integer(RetiresAt)
+    ],
+    #{
+        root_keys_retiring => Active =:= [],
+        retires_at =>
+            case RetiresAt of
+                [] -> undefined;
+                _ -> lists:max(RetiresAt)
+            end
+    }.
 
 %% @private
 prefix(names) -> <<"hex-registry-names\n">>;
