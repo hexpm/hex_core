@@ -72,6 +72,9 @@ build_names(Names, PrivateKey) ->
 %% Builds names resource and signs it with the given signing keys.
 %%
 %% The RSA signature is added only when `PrivateKey' isn't `none'.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_names(map(), private_key() | none, [signing_key()]) -> binary().
 build_names(Names, PrivateKey, SigningKeys) ->
     Payload = encode_names(Names),
@@ -110,6 +113,9 @@ build_versions(Versions, PrivateKey) ->
 %% Builds versions resource and signs it with the given signing keys.
 %%
 %% The RSA signature is added only when `PrivateKey' isn't `none'.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_versions(map(), private_key() | none, [signing_key()]) -> binary().
 build_versions(Versions, PrivateKey, SigningKeys) ->
     Payload = encode_versions(Versions),
@@ -148,6 +154,9 @@ build_package(Package, PrivateKey) ->
 %% Builds package resource and signs it with the given signing keys.
 %%
 %% The RSA signature is added only when `PrivateKey' isn't `none'.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_package(map(), private_key() | none, [signing_key()]) -> binary().
 build_package(Package, PrivateKey, SigningKeys) ->
     Payload = encode_package(Package),
@@ -186,6 +195,9 @@ build_policy(Policy, PrivateKey) ->
 %% Builds policy resource and signs it with the given signing keys.
 %%
 %% The RSA signature is added only when `PrivateKey' isn't `none'.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_policy(map(), private_key() | none, [signing_key()]) -> binary().
 build_policy(Policy, PrivateKey, SigningKeys) ->
     Payload = encode_policy(Policy),
@@ -216,6 +228,9 @@ decode_policy(Payload, Repository, Name) ->
 
 %% @doc
 %% Builds signing key list, signed by the given intermediate keys.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_signing_keys(map(), [signing_key()]) -> binary().
 build_signing_keys(SigningKeys, IntermediateKeys) ->
     Payload = encode_signing_keys(SigningKeys),
@@ -241,6 +256,9 @@ decode_signing_keys(Payload) ->
 
 %% @doc
 %% Builds intermediate key list, signed by the given root keys.
+%%
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec build_intermediate_keys(map(), [signing_key()]) -> binary().
 build_intermediate_keys(IntermediateKeys, RootKeys) ->
     Payload = encode_intermediate_keys(IntermediateKeys),
@@ -272,6 +290,8 @@ sign_protobuf(Payload, PrivateKey) ->
     hex_pb_signed:encode_msg(#{payload => Payload, signature => Signature}, 'Signed').
 
 %% @private
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec sign_protobuf(resource(), binary(), private_key() | none, [signing_key()]) -> binary().
 sign_protobuf(Resource, Payload, PrivateKey, SigningKeys) ->
     Signatures = signatures(prefix(Resource), Payload, SigningKeys),
@@ -279,6 +299,8 @@ sign_protobuf(Resource, Payload, PrivateKey, SigningKeys) ->
     hex_pb_signed:encode_msg(rsa_sign_protobuf(Signed, PrivateKey), 'Signed').
 
 %% @private
+%% Raises `{bad_signature, KeyId}' when a key returns a signature that doesn't
+%% verify with its public key. `KeyId' is the SHA-256 hash of that public key.
 -spec sign_keys(key_list(), binary(), [signing_key()]) -> binary().
 sign_keys(KeyList, Payload, Keys) ->
     Signatures = signatures(prefix(KeyList), Payload, Keys),
@@ -418,10 +440,19 @@ rsa_sign_protobuf(#{payload := Payload} = Signed, PrivateKey) ->
 %% @private
 signatures(Prefix, Payload, Keys) ->
     Message = <<Prefix/binary, Payload/binary>>,
-    [
-        #{key_id => crypto:hash(sha256, public_key_der(Key)), signature => ecdsa_sign(Message, Key)}
-     || Key <- Keys
-    ].
+    [signature(Message, Key) || Key <- Keys].
+
+%% @private
+%% A remote signer, such as a KMS, can return a signature that doesn't match
+%% `public_key'. Clients reject a file with such a signature.
+signature(Message, Key) ->
+    PublicKey = public_key_der(Key),
+    KeyId = crypto:hash(sha256, PublicKey),
+    Signature = ecdsa_sign(Message, Key),
+    case is_binary(Signature) andalso ecdsa_verify(Message, Signature, PublicKey) of
+        true -> #{key_id => KeyId, signature => Signature};
+        false -> erlang:error({bad_signature, KeyId})
+    end.
 
 %% @private
 ecdsa_sign(Message, #{sign := Sign}) ->

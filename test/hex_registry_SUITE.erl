@@ -22,6 +22,7 @@ all() ->
         signatures_key_status_test,
         key_lists_test,
         sign_fun_test,
+        sign_fun_bad_signature_test,
         signed_bytes_test,
         gunzip_test,
         gunzip_empty_members_test,
@@ -613,6 +614,67 @@ sign_fun_test(_Config) ->
             hex_registry:build_signing_keys(SigningList, [FunKey]), IntermediateList
         )
     ),
+    ok.
+
+sign_fun_bad_signature_test(_Config) ->
+    PrivateKey = generate_key(),
+    OtherKey = generate_key(),
+    PublicKey = hex_registry:public_key_der(PrivateKey),
+    KeyId = crypto:hash(sha256, PublicKey),
+    FunKey = fun(Sign) -> #{public_key => PublicKey, sign => Sign} end,
+    Names = #{repository => <<"hexpm">>, packages => []},
+    SigningList = signing_keys([generate_key()]),
+
+    BadKeys = [
+        FunKey(fun(Message) -> public_key:sign(Message, sha256, OtherKey) end),
+        FunKey(fun(_Message) -> <<"garbage">> end),
+        FunKey(fun(_Message) -> {error, timeout} end)
+    ],
+    lists:foreach(
+        fun(BadKey) ->
+            ?assertError(
+                {bad_signature, KeyId}, hex_registry:build_names(Names, none, [BadKey])
+            ),
+            ?assertError(
+                {bad_signature, KeyId}, hex_registry:build_signing_keys(SigningList, [BadKey])
+            ),
+            ?assertError(
+                {bad_signature, KeyId},
+                hex_registry:build_names(Names, none, [PrivateKey, BadKey])
+            )
+        end,
+        BadKeys
+    ),
+
+    #'ECPrivateKey'{parameters = P384, publicKey = P384Point} =
+        public_key:generate_key({namedCurve, secp384r1}),
+    {'SubjectPublicKeyInfo', P384Der, not_encrypted} =
+        public_key:pem_entry_encode(
+            'SubjectPublicKeyInfo', {#'ECPoint'{point = P384Point}, P384}
+        ),
+    lists:foreach(
+        fun(BadPublicKey) ->
+            BadKey = #{
+                public_key => BadPublicKey,
+                sign => fun(Message) -> public_key:sign(Message, sha256, PrivateKey) end
+            },
+            BadKeyId = crypto:hash(sha256, BadPublicKey),
+            ?assertError(
+                {bad_signature, BadKeyId}, hex_registry:build_names(Names, none, [BadKey])
+            ),
+            ?assertError(
+                {bad_signature, BadKeyId},
+                hex_registry:build_intermediate_keys(intermediate_keys([PrivateKey]), [BadKey])
+            )
+        end,
+        [<<"not a key">>, P384Der]
+    ),
+
+    Raises = FunKey(fun(_Message) -> erlang:error({kms, unavailable}) end),
+    ?assertError({kms, unavailable}, hex_registry:build_names(Names, none, [Raises])),
+    ?assertError({kms, unavailable}, hex_registry:build_signing_keys(SigningList, [Raises])),
+    Throws = FunKey(fun(_Message) -> throw(kms_timeout) end),
+    ?assertThrow(kms_timeout, hex_registry:build_names(Names, none, [Throws])),
     ok.
 
 signed_bytes_test(_Config) ->
