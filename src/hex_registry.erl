@@ -465,7 +465,7 @@ check_freshness(Header, PayloadHash, SigningKeys, Opts) ->
             Keys = usable_keys(FreshnessKeys),
             Valid = [
                 ExpiresAt
-             || #{expires := ExpiresAt} = Entry <- parse_freshness(Header),
+             || #{expires := ExpiresAt} = Entry <- freshness_entries(Header),
                 valid_freshness_entry(Entry, PayloadHash, Keys)
             ],
             case Valid of
@@ -624,6 +624,15 @@ gunzip_append([Output | Rest], Acc) ->
     gunzip_append(Rest, gunzip_append(Output, Acc));
 gunzip_append(Output, Acc) when is_binary(Output) ->
     <<Acc/binary, Output/binary>>.
+
+%% @private
+%% Anyone who passes a response on can add entries, and each one costs a
+%% verification
+freshness_entries(Header) ->
+    case parse_freshness(Header) of
+        Entries when length(Entries) > ?MAX_SIGNATURES -> [];
+        Entries -> Entries
+    end.
 
 %% @private
 parse_freshness(Header) when is_binary(Header) ->

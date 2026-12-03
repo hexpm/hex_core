@@ -1476,6 +1476,15 @@ freshness_test(_Config) ->
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
     ),
 
+    %% A header with more than 16 entries isn't checked
+    Entries = fun(Count) ->
+        iolist_to_binary(lists:join(<<", ">>, lists:duplicate(Count, Header)))
+    end,
+    ?assertEqual(ok, hex_registry:check_freshness(Entries(16), Hash, List, Opts)),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(Entries(17), Hash, List, Opts)
+    ),
+
     %% A signing key list without freshness keys turns the check off
     NoKeys = signing_keys([generate_key()]),
     ?assertEqual(ok, hex_registry:check_freshness(undefined, Hash, NoKeys, Opts)),
