@@ -1058,6 +1058,11 @@ update_key_lists_rollback_test(_Config) ->
         hex_registry:update_key_lists(V2, V2#{signing := <<"garbage">>}, Opts)
     ),
 
+    %% A list that the root keys didn't sign gets that error whatever its
+    %% version is
+    Unsigned = key_lists(1, [generate_key()], [Intermediate], [Signing]),
+    ?assertEqual({error, untrusted_key_list}, hex_registry:update_key_lists(Unsigned, V2, Opts)),
+
     %% min_version
     ?assertEqual(
         {error, key_list_rollback},
@@ -1550,6 +1555,21 @@ freshness_test(_Config) ->
     ?assertEqual(
         {error, {freshness_expired, 2000}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
+    ),
+
+    %% An entry that expires more than 60 days from now doesn't count
+    MaxValidity = 60 * 24 * 60 * 60,
+    ?assertEqual(
+        ok,
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1000 + MaxValidity, [Key]), Hash, List, Opts
+        )
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1001 + MaxValidity, [Key]), Hash, List, Opts
+        )
     ),
 
     %% A header with more than 16 entries isn't checked

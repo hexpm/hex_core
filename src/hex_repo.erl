@@ -368,13 +368,15 @@ get_protobuf(Config, Resource, Segments, Decoder) ->
                 {error, _} = Error ->
                     Error
             end;
-        {ok, {304, RespHeaders, _Body}} = NotModified ->
+        {ok, {304, RespHeaders, Body}} ->
             case check_not_modified(RespHeaders, Config) of
-                ok -> NotModified;
+                ok -> {ok, {304, maps:remove(?PAYLOAD_HASH_HEADER, RespHeaders), Body}};
                 {error, _} = Error -> Error
             end;
-        Other ->
-            Other
+        {ok, {Status, RespHeaders, Body}} ->
+            {ok, {Status, maps:remove(?PAYLOAD_HASH_HEADER, RespHeaders), Body}};
+        {error, _} = Error ->
+            Error
     end.
 
 %% @private

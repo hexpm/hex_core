@@ -80,6 +80,9 @@
 
 %% A signing key list can expire at most this many seconds from now
 -define(SIGNING_KEYS_MAX_VALIDITY, 60 * 24 * 60 * 60).
+%% A freshness key is named by a signing key list, so a freshness entry isn't
+%% valid for longer than such a list
+-define(FRESHNESS_MAX_VALIDITY, ?SIGNING_KEYS_MAX_VALIDITY).
 -define(MAX_SIGNATURES, 16).
 
 %%====================================================================
@@ -448,7 +451,8 @@ build_freshness(PayloadHash, ExpiresAt, FreshnessKeys) ->
 %% keys turns the check off.
 %%
 %% An entry of the header counts when a usable freshness key signed it for
-%% the payload hash. Entries that can't be parsed are skipped.
+%% the payload hash and it expires at most 60 days from now. Entries that
+%% can't be parsed are skipped.
 %%
 %% Options:
 %%
@@ -472,6 +476,7 @@ check_freshness(Header, PayloadHash, SigningKeys, Opts) ->
             Valid = [
                 ExpiresAt
              || #{expires := ExpiresAt} = Entry <- freshness_entries(Header),
+                ExpiresAt =< Now + ?FRESHNESS_MAX_VALIDITY,
                 valid_freshness_entry(Entry, PayloadHash, Keys)
             ],
             case Valid of
@@ -752,20 +757,22 @@ stored_key_lists(#{intermediate := _, signing := _} = Stored) ->
 newest_intermediate_keys(Fetched, Stored, RootKeys, Threshold, MinVersion, Now) ->
     #{payload := Payload, list := #{version := Version} = List} =
         Intermediate = decode_key_list(intermediate, Fetched),
+    StoredList =
+        case Stored of
+            none -> none;
+            #{intermediate := #{list := StoredList0}} -> StoredList0
+        end,
+    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
+    signers(intermediate_keys, Intermediate, Trusted) >= Threshold orelse
+        throw({key_list_error, untrusted_key_list}),
     case Stored of
         none ->
-            Version < MinVersion andalso throw({key_list_error, key_list_rollback}),
-            StoredList = none;
-        #{
-            intermediate := #{
-                payload := StoredPayload, list := #{version := StoredVersion} = StoredList
-            }
-        } ->
+            Version < MinVersion andalso throw({key_list_error, key_list_rollback});
+        #{intermediate := #{payload := StoredPayload, list := #{version := StoredVersion}}} ->
             Version < StoredVersion andalso throw({key_list_error, key_list_rollback}),
             Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
                 throw({key_list_error, key_list_conflict})
     end,
-    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
     verify_key_list(intermediate_keys, Intermediate, Trusted, Threshold, Now),
     List.
 

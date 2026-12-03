@@ -528,6 +528,10 @@ freshness_test(_Config) ->
     {ok, {200, FromServer, _}} = hex_repo:get_names(Sent#{repo_verify => false}),
     ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, FromServer)),
     ?assertMatch({ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}}, hex_repo:get_names(Sent)),
+    {ok, {304, NotModified, _}} = hex_repo:get_names(Sent#{
+        http_etag => <<"\"a\"">>, repo_payload_hash => HexHash
+    }),
+    ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, NotModified)),
     ?assertMatch(
         {ok, {304, _, _}},
         hex_repo:get_names(Missing#{repo_verify => false, http_etag => <<"\"a\"">>})
