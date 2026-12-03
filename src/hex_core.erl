@@ -139,6 +139,13 @@
         "UOPoig+LvpHBXnDgVG7fOMWmgP7FFJaV7dOxCYdEGrVRhZYybVpZCfhUzpfIcJPs\n"
         "cZ1e9DG67fltCDpSzUU1PPx5+5bI9cf3\n"
         "-----END PUBLIC KEY-----\n"
+    >>,
+    <<
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE+J4+nS1KQoGW2+Y7/ZaHpqbKPAfHZNp2\n"
+        "FXg7GTEzrvGgP7eo0NM9MEv5yxD2IsAPw9Rtz+URpS2GZcXMg6ETIr01MfZkTX4j\n"
+        "CbRfoN0A1dYcYoroPyj4rIi/PV2+2HxW\n"
+        "-----END PUBLIC KEY-----\n"
     >>
 ]).
 
