@@ -573,7 +573,7 @@ decode_and_verify_signed(Signed, PublicKey) ->
         check_signature_entries(Signed, 3),
         decode_signed(Signed)
     of
-        #{payload := Payload, signature := Signature} ->
+        #{payload := Payload, signature := Signature} when is_binary(Payload) ->
             case verify(Payload, Signature, PublicKey) of
                 true -> {ok, Payload};
                 false -> {error, bad_signature};

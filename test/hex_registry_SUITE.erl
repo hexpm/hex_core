@@ -1412,6 +1412,11 @@ unpack_without_rsa_signature_test(_Config) ->
         {error, bad_signature},
         hex_registry:unpack_names(zlib:gzip(<<"garbage">>), <<"hexpm">>, TestPublicKey)
     ),
+    %% A signature without a payload
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(zlib:gzip(<<16#12, 1, 0>>), <<"hexpm">>, TestPublicKey)
+    ),
     ok.
 
 %% A message with more signature entries than a client verifies isn't
