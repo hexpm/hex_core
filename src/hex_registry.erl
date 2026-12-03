@@ -86,6 +86,9 @@
 %% valid for longer than such a list
 -define(FRESHNESS_MAX_VALIDITY, ?SIGNING_KEYS_MAX_VALIDITY).
 -define(MAX_SIGNATURES, 16).
+%% The payload of a key list is decoded before its signatures are verified,
+%% because the list names the root keys that it revokes
+-define(KEY_LIST_MAX_UNCOMPRESSED_SIZE, 64 * 1024).
 %% A DER-encoded SubjectPublicKeyInfo of a P-256 or P-384 key up to the
 %% coordinates of the uncompressed point
 -define(P256_PUBLIC_KEY,
@@ -565,7 +568,10 @@ decode_signed(Signed) ->
 %% @private
 -spec decode_and_verify_signed(binary(), public_key()) -> {ok, binary()} | {error, term()}.
 decode_and_verify_signed(Signed, PublicKey) ->
-    try decode_signed(Signed) of
+    try
+        check_signature_entries(Signed, 3),
+        decode_signed(Signed)
+    of
         #{payload := Payload, signature := Signature} ->
             case verify(Payload, Signature, PublicKey) of
                 true -> {ok, Payload};
@@ -928,9 +934,9 @@ signed_key_list(KeyList, #{payload := Payload, signatures := Signatures}, Keys) 
 %% A list that can't be decoded gets the same error as one without a valid
 %% signature
 decode_key_list(Name, KeyLists) ->
-    MaxSize = maps:get(registry_max_uncompressed_size, hex_core:default_config()),
     try
-        {ok, SignedKeys} = gunzip(maps:get(Name, KeyLists), MaxSize),
+        {ok, SignedKeys} = gunzip(maps:get(Name, KeyLists), ?KEY_LIST_MAX_UNCOMPRESSED_SIZE),
+        check_signature_entries(SignedKeys, 2),
         #{payload := Payload, signatures := Signatures} =
             hex_pb_signed:decode_msg(SignedKeys, 'SignedKeys'),
         #{version := Version, expires_at := ExpiresAt} =
@@ -1060,8 +1066,11 @@ ecdsa_sign(Message, #'ECPrivateKey'{parameters = {namedCurve, ?'secp384r1'}} = K
 %% @private
 %% A message that can't be decoded gets the same error as one without a
 %% valid signature
-decode_and_verify(MessageName, Binary, Prefix, Keys) ->
-    try hex_pb_signed:decode_msg(Binary, MessageName) of
+decode_and_verify('Signed' = MessageName, Binary, Prefix, Keys) ->
+    try
+        check_signature_entries(Binary, 3),
+        hex_pb_signed:decode_msg(Binary, MessageName)
+    of
         #{payload := Payload, signatures := Signatures} when is_binary(Payload) ->
             case signed_by(<<Prefix/binary, Payload/binary>>, Signatures, Keys) of
                 true -> {ok, Payload};
@@ -1072,6 +1081,68 @@ decode_and_verify(MessageName, Binary, Prefix, Keys) ->
     catch
         error:{gpb_error, _} -> {error, bad_signature}
     end.
+
+%% @private
+%% The signatures aren't signed, and the decoder builds a term for each
+%% entry, so a message with more entries than a client verifies isn't
+%% decoded. Raises the error of a message that can't be decoded.
+check_signature_entries(Binary, Field) ->
+    case signature_entries(Binary, (Field bsl 3) bor 2, 0) > ?MAX_SIGNATURES of
+        true -> erlang:error({gpb_error, too_many_signatures});
+        false -> ok
+    end.
+
+%% @private
+%% Counts the fields with the key `Entry' at the top level of a message, up
+%% to one more than the limit. A message that this can't read to its end
+%% counts as over the limit, because the decoder skips some fields that this
+%% doesn't read and decodes the entries after them.
+signature_entries(_Binary, _Entry, Count) when Count > ?MAX_SIGNATURES ->
+    Count;
+signature_entries(<<>>, _Entry, Count) ->
+    Count;
+signature_entries(Binary, Entry, Count) ->
+    case next_field(Binary) of
+        {Entry, Rest} -> signature_entries(Rest, Entry, Count + 1);
+        {_Other, Rest} -> signature_entries(Rest, Entry, Count);
+        error -> ?MAX_SIGNATURES + 1
+    end.
+
+%% @private
+%% The key of the first field of a message, which is its number and wire
+%% type, and the bytes after the field
+next_field(Binary) ->
+    try
+        {Key, Rest0} = varint(Binary),
+        Rest =
+            case Key band 7 of
+                0 ->
+                    {_Value, Rest1} = varint(Rest0),
+                    Rest1;
+                1 ->
+                    <<_:8/binary, Rest1/binary>> = Rest0,
+                    Rest1;
+                2 ->
+                    {Length, Rest1} = varint(Rest0),
+                    <<_:Length/binary, Rest2/binary>> = Rest1,
+                    Rest2;
+                5 ->
+                    <<_:4/binary, Rest1/binary>> = Rest0,
+                    Rest1
+            end,
+        {Key, Rest}
+    catch
+        error:_ -> error
+    end.
+
+%% @private
+varint(Binary) ->
+    varint(Binary, 0, 0).
+
+varint(<<1:1, Bits:7, Rest/binary>>, Shift, Value) when Shift < 64 ->
+    varint(Rest, Shift + 7, Value bor (Bits bsl Shift));
+varint(<<0:1, Bits:7, Rest/binary>>, Shift, Value) when Shift < 64 ->
+    {Value bor (Bits bsl Shift), Rest}.
 
 %% @private
 usable_keys(Keys) ->

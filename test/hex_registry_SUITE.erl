@@ -32,6 +32,7 @@ all() ->
         revoked_root_key_stays_revoked_test,
         public_key_encoding_test,
         unpack_without_rsa_signature_test,
+        signature_entries_not_decoded_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
         p384_test,
@@ -1410,6 +1411,76 @@ unpack_without_rsa_signature_test(_Config) ->
     ?assertEqual(
         {error, bad_signature},
         hex_registry:unpack_names(zlib:gzip(<<"garbage">>), <<"hexpm">>, TestPublicKey)
+    ),
+    ok.
+
+%% A message with more signature entries than a client verifies isn't
+%% decoded, so a small response can't make the client build millions of terms
+signature_entries_not_decoded_test(_Config) ->
+    TestPublicKey = ct:get_config({ssl_certs, test_pub}),
+    Signing = generate_key(),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    {ok, Signed} = hex_registry:gunzip(hex_registry:build_names(Names, none, [Signing]), infinity),
+    Entries = fun(Count) -> <<Signed/binary, (binary:copy(<<16#1A, 0>>, Count))/binary>> end,
+    List = signing_keys([Signing]),
+    ?assertMatch({ok, _}, hex_registry:decode_and_verify_signatures(Entries(15), names, List)),
+    ?assertEqual(
+        {error, bad_signature}, hex_registry:decode_and_verify_signatures(Entries(16), names, List)
+    ),
+
+    %% 16 MiB of empty entries, also after a group, which the decoder skips
+    Many = binary:copy(<<16#1A, 0>>, 8 * 1024 * 1024),
+    Memory = fun(Fun) ->
+        Parent = self(),
+        {Pid, Ref} = spawn_monitor(fun() ->
+            Result = Fun(),
+            {memory, Bytes} = process_info(self(), memory),
+            Parent ! {result, Result, Bytes}
+        end),
+        receive
+            {result, Result, Bytes} ->
+                receive
+                    {'DOWN', Ref, process, Pid, _} -> ok
+                end,
+                {Result, Bytes}
+        end
+    end,
+    [
+        ?assertMatch(
+            {{error, bad_signature}, Bytes} when Bytes < 1024 * 1024,
+            Memory(Fun)
+        )
+     || Fun <- [
+            fun() -> hex_registry:decode_and_verify_signatures(Many, names, List) end,
+            fun() ->
+                hex_registry:decode_and_verify_signatures(
+                    <<16#7B, 16#7C, Many/binary>>, names, List
+                )
+            end,
+            fun() -> hex_registry:unpack_names(zlib:gzip(Many), <<"hexpm">>, TestPublicKey) end
+        ]
+    ],
+
+    %% A key list file is at most 64 KiB
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    Lists = key_lists(1, [Root], [Intermediate], [Signing]),
+    {ok, SignedKeys} = hex_registry:gunzip(maps:get(signing, Lists), infinity),
+    Padded = fun(Size) ->
+        %% An unknown field, which a decoder skips
+        Padding = Size - byte_size(SignedKeys) - 4,
+        Lists#{
+            signing := zlib:gzip(
+                <<SignedKeys/binary, 16#7A, (16#80 bor (Padding band 16#7F)),
+                    (16#80 bor ((Padding bsr 7) band 16#7F)), (Padding bsr 14), 0:(Padding * 8)>>
+            )
+        }
+    end,
+    ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Padded(64 * 1024), none, Opts)),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Padded(64 * 1024 + 1), none, Opts)
     ),
     ok.
 
