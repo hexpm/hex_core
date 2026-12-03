@@ -324,8 +324,9 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %% The second map of the result has:
 %%
 %%   * `revoked' - `true' when a key that is usable in the stored lists
-%%     isn't usable in the fetched ones. The client then drops the registry
-%%     files it cached.
+%%     isn't usable in the fetched ones, also when the stored lists are
+%%     below `min_version'. The client then drops the registry files it
+%%     cached.
 %%   * `root_keys_retiring' - `true' when the fetched intermediate key list
 %%     marks no configured root key `KEY_ACTIVE'. The client then tells the
 %%     user to update it.
@@ -355,7 +356,12 @@ update_key_lists(
 ) ->
     MinVersion = maps:get(min_version, Opts, 0),
     Now = maps:get(now, Opts, erlang:system_time(second)),
-    Stored = stored_key_lists(Stored0, MinVersion),
+    Decoded = stored_key_lists(Stored0),
+    Stored =
+        case Decoded of
+            #{intermediate := #{list := #{version := Version}}} when Version < MinVersion -> none;
+            _ -> Decoded
+        end,
     try
         Threshold = root_threshold(Opts),
         Intermediate = newest_intermediate_keys(
@@ -363,7 +369,7 @@ update_key_lists(
         ),
         Signing = newest_signing_keys(Fetched, Stored, Intermediate, Now),
         Info = maps:merge(
-            #{revoked => revoked(Stored, Intermediate, Signing)},
+            #{revoked => revoked(Decoded, Intermediate, Signing)},
             root_keys_retiring(RootKeys, Intermediate)
         ),
         {ok, maps:with([intermediate, signing], Fetched), Info}
@@ -723,12 +729,10 @@ freshness_payload(ExpiresAt, PayloadHash) ->
     <<ExpiresAt:64/signed-big, PayloadHash/binary>>.
 
 %% @private
-stored_key_lists(none, _MinVersion) ->
+stored_key_lists(none) ->
     none;
-stored_key_lists(#{intermediate := _, signing := _} = Stored, MinVersion) ->
+stored_key_lists(#{intermediate := _, signing := _} = Stored) ->
     try decode_key_list(intermediate, Stored) of
-        #{list := #{version := Version}} when Version < MinVersion ->
-            none;
         Intermediate ->
             Signing =
                 try
