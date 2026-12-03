@@ -20,10 +20,23 @@ See "Configuration" and "Wrapper Module" sections for more information on custom
 
 ### Repository
 
+Registry resources of Hex.pm are verified with key lists that the repository
+serves and the Hex.pm root keys in the default config sign. Fetch the lists,
+store them, and pass them with every request:
+
+```erlang
+> {ok, KeyLists, _} = hex_repo:update_key_lists(Config).
+> RepoConfig = Config#{repo_key_lists => KeyLists}.
+```
+
+Fetch them again with `hex_repo:update_key_lists(RepoConfig)`, which checks
+the new lists against the stored ones, when they are a day old and after an
+`untrusted_signature` or `untrusted_freshness` error.
+
 Get all package names:
 
 ```erlang
-> hex_repo:get_names(Config).
+> hex_repo:get_names(RepoConfig).
 {ok,{200, ...,
      #{packages => [
            #{name => <<"package1">>},
@@ -34,7 +47,7 @@ Get all package names:
 Get all package versions from repository:
 
 ```erlang
-> hex_repo:get_versions(Config).
+> hex_repo:get_versions(RepoConfig).
 {ok,{200, ...,
      #{packages => [[
            #{name => <<"package1">>, retired => [], versions => [<<"1.0.0">>]},
@@ -45,7 +58,7 @@ Get all package versions from repository:
 Get package releases from repository:
 
 ```erlang
-> hex_repo:get_package(Config, <<"package1">>).
+> hex_repo:get_package(RepoConfig, <<"package1">>).
 {ok,{200, ...,
      #{releases => [
            #{checksum => ..., version => <<"0.5.0">>, dependencies => []}],
@@ -144,7 +157,7 @@ Config = maps:merge(hex_core:default_config(), #{
   http_adapter => {my_hackney_adapter, my_hackney_adapter_config},
   http_user_agent_fragment => <<"(my_app/0.1.0) (hackney/1.12.1) ">>
 }),
-hex_repo:get_names(Config).
+hex_api_package:get(Config, <<"package1">>).
 
 %% my_hackney_adapter.erl
 -module(my_hackney_adapter).
@@ -186,7 +199,7 @@ get_api_package(Name) ->
       end.
 
 get_repo_versions() ->
-      case hex_repo:get_versions(config()) of
+      case hex_repo:get_versions(repo_config()) of
           {ok, {200, _Headers, Payload}} ->
               {ok, maps:get(packages, Payload)};
 

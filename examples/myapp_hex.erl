@@ -22,7 +22,7 @@ get_api_package(Name) ->
 
 get_repo_versions() ->
     Result = with_http_cache(repo_versions, fun(Config) ->
-        hex_repo:get_versions(maps:merge(Config, config()))
+        hex_repo:get_versions(maps:merge(Config, repo_config()))
     end),
     case Result of
         {ok, {200, _Headers, Payload}} ->
@@ -52,6 +52,15 @@ config() ->
     Config3 = maybe_put_api_key(Config2),
     Config3.
 
+%% The key lists that registry resources of Hex.pm are verified with. They are
+%% fetched on every call here. A real client stores them and fetches them
+%% again when they are a day old.
+repo_config() ->
+    Config = (config())#{repo_key_lists => get_cache(key_lists, undefined)},
+    {ok, KeyLists, _Info} = hex_repo:update_key_lists(Config),
+    ok = put_cache(key_lists, KeyLists),
+    Config#{repo_key_lists => KeyLists}.
+
 put_http_config(Config) ->
     maps:put(http_user_agent_fragment, <<"(myapp/1.0.0) (httpc)">>, Config).
 
@@ -63,10 +72,18 @@ maybe_put_api_key(Config) ->
 
 with_http_cache(Key, Fun) ->
     ETag = get_cache({etag, Key}, <<"">>),
-    Config = #{http_etag => ETag},
+    %% The freshness header of a `304' is checked against the payload hash of
+    %% the cached resource
+    Config = #{
+        http_etag => ETag,
+        repo_payload_hash => get_cache({payload_hash, Key}, undefined)
+    },
     case Fun(Config) of
         {ok, {200, Headers, Body}} ->
             ok = put_cache({etag, Key}, ETag),
+            ok = put_cache(
+                {payload_hash, Key}, maps:get(<<"x-hex-payload-hash">>, Headers, undefined)
+            ),
             ok = put_cache({body, Key}, Body),
             {200, Headers, Body};
         {ok, {304, Headers, _Body}} ->
