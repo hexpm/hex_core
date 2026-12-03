@@ -390,7 +390,7 @@ root_keys_organization_test(_Config) ->
 default_root_keys_test(_Config) ->
     #{
         repo_public_key := undefined,
-        repo_root_keys := [_, _] = RootKeys,
+        repo_root_keys := [_, _, _] = RootKeys,
         repo_root_threshold := 2,
         repo_min_key_list_version := 1
     } = hex_core:default_config(),
