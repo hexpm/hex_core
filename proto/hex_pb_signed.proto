@@ -44,6 +44,10 @@ message IntermediateKeys {
   repeated Key intermediate_keys = 3;
   // The repository's root keys and their status
   repeated Key root_keys = 4;
+  // Clients reject a signing key list with a lower version. A repository
+  // sets it to the version of its signing key list when it revokes an
+  // intermediate key.
+  optional uint64 min_signing_keys_version = 5;
 }
 
 message Key {

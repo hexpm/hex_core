@@ -26,6 +26,7 @@ all() ->
         unknown_algorithm_test,
         update_key_lists_test,
         update_key_lists_rollback_test,
+        min_signing_keys_version_test,
         update_key_lists_expiry_test,
         update_key_lists_revoked_test,
         update_key_lists_retiring_test,
@@ -1086,6 +1087,74 @@ update_key_lists_rollback_test(_Config) ->
             },
             V2,
             Opts
+        )
+    ),
+    ok.
+
+%% The intermediate key list sets the lowest version of the signing key
+%% list, which holds after the intermediate key that signed the stored list
+%% is revoked
+min_signing_keys_version_test(_Config) ->
+    Root = generate_key(),
+    I1 = generate_key(),
+    I2 = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    [I1Key, I2Key] = active_keys([I1, I2]),
+    Intermediate = fun(Version, IntermediateKeys, Extra) ->
+        hex_registry:build_intermediate_keys(
+            maps:merge(
+                #{
+                    version => Version,
+                    expires_at => 2000,
+                    intermediate_keys => IntermediateKeys,
+                    root_keys => active_keys([Root])
+                },
+                Extra
+            ),
+            [Root]
+        )
+    end,
+    SigningList = fun(Version, Signer) ->
+        hex_registry:build_signing_keys(
+            #{version => Version, expires_at => 2000, signing_keys => active_keys([Signing])},
+            [Signer]
+        )
+    end,
+    S10 = SigningList(10, I1),
+    S51 = SigningList(51, I2),
+    S52 = SigningList(52, I1),
+    Stored = #{intermediate => Intermediate(1, [I1Key, I2Key], #{}), signing => S51},
+    ?assertMatch({ok, Stored, _}, hex_registry:update_key_lists(Stored, none, Opts)),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(Stored#{signing := S10}, Stored, Opts)
+    ),
+
+    Revoked = [I1Key, I2Key#{status := 'KEY_REVOKED'}],
+    WithFloor = Intermediate(2, Revoked, #{min_signing_keys_version => 51}),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(#{intermediate => WithFloor, signing => S10}, Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:update_key_lists(#{intermediate => WithFloor, signing => S10}, none, Opts)
+    ),
+    ?assertEqual(
+        {error, key_list_rollback},
+        hex_registry:unpack_key_lists(#{intermediate => WithFloor, signing => S10}, Opts)
+    ),
+    Newest = #{intermediate => WithFloor, signing => S52},
+    ?assertMatch({ok, Newest, _}, hex_registry:update_key_lists(Newest, Stored, Opts)),
+    ?assertMatch({ok, _}, hex_registry:unpack_key_lists(Newest, Opts)),
+
+    %% A list without the field sets no lowest version
+    WithoutFloor = Intermediate(2, Revoked, #{}),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            #{intermediate => WithoutFloor, signing => S10}, Stored, Opts
         )
     ),
     ok.
