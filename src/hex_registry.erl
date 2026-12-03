@@ -804,7 +804,7 @@ newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
 %% intermediate key that signed the stored list is revoked.
 check_min_signing_keys_version(#{version := Version}, IntermediateList) ->
     case maps:get(min_signing_keys_version, IntermediateList, 0) of
-        MinVersion when is_integer(MinVersion), Version < MinVersion ->
+        MinVersion when Version < MinVersion ->
             throw({key_list_error, key_list_rollback});
         _ ->
             ok
