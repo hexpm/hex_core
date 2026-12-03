@@ -355,7 +355,7 @@ get_protobuf(Config, Resource, Segments, Decoder) ->
 
     case get(Config, build_url(Config, Segments), ReqHeaders) of
         {ok, {200, RespHeaders, Compressed}} ->
-            case hex_registry:gunzip(Compressed, registry_max_uncompressed_size(Config)) of
+            case gunzip(Compressed, Config) of
                 {ok, Signed} ->
                     %% The payload hash is only ever the one computed here
                     RespHeaders0 = maps:remove(?PAYLOAD_HASH_HEADER, RespHeaders),
@@ -375,6 +375,22 @@ get_protobuf(Config, Resource, Segments, Decoder) ->
             end;
         Other ->
             Other
+    end.
+
+%% @private
+%% A resource of a repository with root keys that isn't gzip data gets the
+%% error of a resource without a valid signature.
+gunzip(Compressed, Config) ->
+    MaxSize = registry_max_uncompressed_size(Config),
+    case maps:get(repo_root_keys, Config, undefined) of
+        undefined ->
+            hex_registry:gunzip(Compressed, MaxSize);
+        _RootKeys ->
+            try
+                hex_registry:gunzip(Compressed, MaxSize)
+            catch
+                error:data_error -> {error, untrusted_signature}
+            end
     end.
 
 %% @private
