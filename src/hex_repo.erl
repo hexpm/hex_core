@@ -486,7 +486,7 @@ hex_decode(_Other) ->
 key_lists_opts(RootKeys, Config) ->
     #{
         root_keys => root_keys(RootKeys),
-        root_threshold => maps:get(repo_root_threshold, Config, 1),
+        root_threshold => maps:get(repo_root_threshold, Config),
         min_version => maps:get(repo_min_key_list_version, Config, 0)
     }.
 

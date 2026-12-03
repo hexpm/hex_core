@@ -66,8 +66,8 @@
 %%   header of a `304' response is checked against it (default: `undefined').
 %%
 %% * `repo_root_threshold' - How many different root keys of `repo_root_keys'
-%%   have to sign the intermediate key list. `1' for a repository whose config
-%%   doesn't set it (defaults to `2', the threshold of the hexpm root keys).
+%%   have to sign the intermediate key list. Required when `repo_root_keys' is
+%%   set (defaults to `2', the threshold of the hexpm root keys).
 %%
 %% * `repo_min_key_list_version' - The lowest version of the intermediate key
 %%   list that is accepted, from the repository and in `repo_key_lists'.

@@ -245,6 +245,10 @@ update_key_lists_test(_Config) ->
     Threshold = Config#{repo_root_keys => [RootPem, OtherRootPem], repo_root_threshold => 2},
     ?assertEqual({error, untrusted_key_list}, hex_repo:update_key_lists(Threshold)),
     ?assertMatch({ok, V2, _}, hex_repo:update_key_lists(Threshold#{repo_root_threshold => 1})),
+    ?assertError(
+        {badkey, repo_root_threshold},
+        hex_repo:update_key_lists(maps:remove(repo_root_threshold, Threshold))
+    ),
     ?assertEqual(
         {error, key_list_unavailable},
         hex_repo:update_key_lists((fixtures_config(#{}))#{repo_root_keys => [RootPem]})
