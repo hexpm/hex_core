@@ -22,6 +22,7 @@ all() ->
         signatures_key_status_test,
         key_lists_test,
         trusted_root_keys_test,
+        too_many_signatures_test,
         update_key_lists_test,
         update_key_lists_rollback_test,
         update_key_lists_expiry_test,
@@ -371,25 +372,31 @@ signatures_prefix_test(_Config) ->
      || KeyList <- [intermediate_keys, signing_keys]
     ],
 
-    [ListKey] = active_keys([Key]),
-    SigningList = zlib:gunzip(hex_registry:build_signing_keys(SigningKeys, [Key])),
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1999999000},
+    IntermediatePayload = hex_registry:encode_intermediate_keys(intermediate_keys([Intermediate])),
+    SigningPayload = hex_registry:encode_signing_keys(SigningKeys),
+    Lists = fun(IntermediatePrefix, SigningPrefix) ->
+        #{
+            intermediate => zlib:gzip(
+                hex_registry:sign_keys(IntermediatePrefix, IntermediatePayload, [Root])
+            ),
+            signing => zlib:gzip(
+                hex_registry:sign_keys(SigningPrefix, SigningPayload, [Intermediate])
+            )
+        }
+    end,
     ?assertMatch(
-        {ok, _}, hex_registry:decode_and_verify_signed_keys(SigningList, signing_keys, [ListKey])
+        {ok, _}, hex_registry:unpack_key_lists(Lists(intermediate_keys, signing_keys), Opts)
     ),
     ?assertEqual(
-        {error, bad_signature},
-        hex_registry:decode_and_verify_signed_keys(SigningList, intermediate_keys, [ListKey])
-    ),
-    IntermediateList = zlib:gunzip(
-        hex_registry:build_intermediate_keys(intermediate_keys([Key]), [Key])
-    ),
-    ?assertMatch(
-        {ok, _},
-        hex_registry:decode_and_verify_signed_keys(IntermediateList, intermediate_keys, [ListKey])
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(Lists(signing_keys, signing_keys), Opts)
     ),
     ?assertEqual(
-        {error, bad_signature},
-        hex_registry:decode_and_verify_signed_keys(IntermediateList, signing_keys, [ListKey])
+        {error, untrusted_key_list},
+        hex_registry:unpack_key_lists(Lists(intermediate_keys, intermediate_keys), Opts)
     ),
     ok.
 
@@ -520,58 +527,60 @@ key_lists_test(_Config) ->
 
     IntermediateList = (intermediate_keys([Intermediate]))#{root_keys => [RootKey]},
     IntermediateFile = hex_registry:build_intermediate_keys(IntermediateList, [Root]),
-    ?assertEqual(
-        {ok, IntermediateList},
-        hex_registry:unpack_intermediate_keys(IntermediateFile, [RootKey], none)
-    ),
-    ?assertEqual(
-        {ok, IntermediateList},
-        hex_registry:unpack_intermediate_keys(IntermediateFile, [OtherRootKey, RootKey], none)
-    ),
-    ?assertEqual(
-        {error, bad_signature},
-        hex_registry:unpack_intermediate_keys(IntermediateFile, [OtherRootKey], none)
-    ),
-    ?assertEqual(
-        {error, bad_signature}, hex_registry:unpack_intermediate_keys(IntermediateFile, [], none)
-    ),
-    ?assertEqual(
-        {error, bad_signature},
-        hex_registry:unpack_intermediate_keys(zlib:gzip(<<"garbage!">>), [RootKey], none)
-    ),
-
     SigningList = signing_keys([Signing]),
     SigningFile = hex_registry:build_signing_keys(SigningList, [Intermediate]),
-    ?assertEqual(
-        {ok, SigningList}, hex_registry:unpack_signing_keys(SigningFile, IntermediateList)
+    Unpack = fun(IntermediateGz, SigningGz, RootKeys) ->
+        hex_registry:unpack_key_lists(
+            #{intermediate => IntermediateGz, signing => SigningGz},
+            #{root_keys => RootKeys, now => 1999999000}
+        )
+    end,
+    ?assertMatch(
+        {ok, #{intermediate_keys := IntermediateList, signing_keys := SigningList}},
+        Unpack(IntermediateFile, SigningFile, [RootKey])
     ),
+    ?assertMatch({ok, _}, Unpack(IntermediateFile, SigningFile, [OtherRootKey, RootKey])),
     ?assertEqual(
-        {error, bad_signature},
-        hex_registry:unpack_signing_keys(
-            hex_registry:build_signing_keys(SigningList, [OtherIntermediate]), IntermediateList
+        {error, untrusted_key_list}, Unpack(IntermediateFile, SigningFile, [OtherRootKey])
+    ),
+    ?assertEqual({error, untrusted_key_list}, Unpack(IntermediateFile, SigningFile, [])),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        Unpack(zlib:gzip(<<"garbage!">>), SigningFile, [RootKey])
+    ),
+
+    ?assertEqual(
+        {error, untrusted_key_list},
+        Unpack(
+            IntermediateFile,
+            hex_registry:build_signing_keys(SigningList, [OtherIntermediate]),
+            [RootKey]
         )
     ),
     ?assertEqual(
-        {error, bad_signature},
-        hex_registry:unpack_signing_keys(
-            hex_registry:build_signing_keys(SigningList, [Root]), IntermediateList
-        )
+        {error, untrusted_key_list},
+        Unpack(IntermediateFile, hex_registry:build_signing_keys(SigningList, [Root]), [RootKey])
     ),
     [RevokedIntermediate] = active_keys([Intermediate]),
     ?assertEqual(
-        {error, bad_signature},
-        hex_registry:unpack_signing_keys(
+        {error, untrusted_key_list},
+        Unpack(
+            hex_registry:build_intermediate_keys(
+                IntermediateList#{
+                    intermediate_keys := [RevokedIntermediate#{status := 'KEY_REVOKED'}]
+                },
+                [Root]
+            ),
             SigningFile,
-            IntermediateList#{
-                intermediate_keys := [RevokedIntermediate#{status := 'KEY_REVOKED'}]
-            }
+            [RootKey]
         )
     ),
-    ?assertEqual(
-        {ok, SigningList},
-        hex_registry:unpack_signing_keys(
+    ?assertMatch(
+        {ok, #{signing_keys := SigningList}},
+        Unpack(
+            IntermediateFile,
             hex_registry:build_signing_keys(SigningList, [OtherIntermediate, Intermediate]),
-            IntermediateList
+            [RootKey]
         )
     ),
 
@@ -623,12 +632,18 @@ sign_fun_test(_Config) ->
         hex_registry:decode_and_verify_signatures(FromPrivateKey, names, SigningKeys)
     ),
 
+    Root = generate_key(),
     SigningList = signing_keys([generate_key()]),
-    IntermediateList = intermediate_keys([PrivateKey]),
-    ?assertEqual(
-        {ok, SigningList},
-        hex_registry:unpack_signing_keys(
-            hex_registry:build_signing_keys(SigningList, [FunKey]), IntermediateList
+    KeyLists = #{
+        intermediate => hex_registry:build_intermediate_keys(
+            intermediate_keys([PrivateKey]), [Root]
+        ),
+        signing => hex_registry:build_signing_keys(SigningList, [FunKey])
+    },
+    ?assertMatch(
+        {ok, #{signing_keys := SigningList}},
+        hex_registry:unpack_key_lists(
+            KeyLists, #{root_keys => active_keys([Root]), now => 1999999000}
         )
     ),
     ok.
@@ -781,31 +796,19 @@ gunzip_one_byte_members_test(_Config) ->
     ok.
 
 trusted_root_keys_test(_Config) ->
-    A = generate_key(),
-    B = generate_key(),
-    [KeyA, KeyB] = Configured = active_keys([A, B]),
+    [KeyA, KeyB] = Configured = active_keys([generate_key(), generate_key()]),
     List = intermediate_keys([generate_key()]),
-    SignedByA = hex_registry:build_intermediate_keys(List, [A]),
-    SignedByB = hex_registry:build_intermediate_keys(List, [B]),
-    SignedByBoth = hex_registry:build_intermediate_keys(List, [A, B]),
-    Unpack = fun(File, Stored) ->
-        hex_registry:unpack_intermediate_keys(File, Configured, Stored)
-    end,
     Stored = fun(RootKeys) -> List#{root_keys := RootKeys} end,
 
     ?assertEqual(Configured, hex_registry:trusted_root_keys(Configured, none)),
-    ?assertEqual({ok, List}, Unpack(SignedByA, none)),
-    ?assertEqual({ok, List}, Unpack(SignedByB, none)),
-
-    Revoked = Stored([KeyA#{status := 'KEY_REVOKED'}, KeyB]),
-    ?assertEqual([KeyB], hex_registry:trusted_root_keys(Configured, Revoked)),
-    ?assertEqual({error, bad_signature}, Unpack(SignedByA, Revoked)),
-    ?assertEqual({ok, List}, Unpack(SignedByB, Revoked)),
-    ?assertEqual({ok, List}, Unpack(SignedByBoth, Revoked)),
-
-    Retiring = Stored([KeyA#{status := 'KEY_RETIRING'}, KeyB]),
-    ?assertEqual(Configured, hex_registry:trusted_root_keys(Configured, Retiring)),
-    ?assertEqual({ok, List}, Unpack(SignedByA, Retiring)),
+    ?assertEqual(
+        [KeyB],
+        hex_registry:trusted_root_keys(Configured, Stored([KeyA#{status := 'KEY_REVOKED'}, KeyB]))
+    ),
+    ?assertEqual(
+        Configured,
+        hex_registry:trusted_root_keys(Configured, Stored([KeyA#{status := 'KEY_RETIRING'}, KeyB]))
+    ),
 
     NotUsable = [
         KeyA#{status := 'KEY_STATUS_UNSPECIFIED'},
@@ -814,19 +817,41 @@ trusted_root_keys_test(_Config) ->
     ],
     lists:foreach(
         fun(StoredKeyA) ->
-            ?assertEqual({error, bad_signature}, Unpack(SignedByA, Stored([StoredKeyA, KeyB]))),
-            ?assertEqual({ok, List}, Unpack(SignedByB, Stored([StoredKeyA, KeyB])))
+            ?assertEqual(
+                [KeyB], hex_registry:trusted_root_keys(Configured, Stored([StoredKeyA, KeyB]))
+            )
         end,
         NotUsable
     ),
 
-    ?assertEqual({ok, List}, Unpack(SignedByA, Stored([KeyB]))),
-    ?assertEqual({ok, List}, Unpack(SignedByA, Stored([]))),
+    ?assertEqual(Configured, hex_registry:trusted_root_keys(Configured, Stored([KeyB]))),
+    ?assertEqual(Configured, hex_registry:trusted_root_keys(Configured, Stored([]))),
 
     %% The status of a configured key isn't used.
+    RevokedA = KeyA#{status := 'KEY_REVOKED'},
+    ?assertEqual([RevokedA], hex_registry:trusted_root_keys([RevokedA], none)),
+    ok.
+
+too_many_signatures_test(_Config) ->
+    Key = generate_key(),
+    SigningKeys = signing_keys([Key]),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    #{payload := Payload, signatures := [Signature]} =
+        Signed = hex_registry:decode_signed(
+            zlib:gunzip(hex_registry:build_names(Names, none, [Key]))
+        ),
+    Junk = Signature#{signature := <<"junk">>},
+    With = fun(Count) ->
+        hex_pb_signed:encode_msg(
+            Signed#{signatures := lists:duplicate(Count, Junk) ++ [Signature]}, 'Signed'
+        )
+    end,
     ?assertEqual(
-        {ok, List},
-        hex_registry:unpack_intermediate_keys(SignedByA, [KeyA#{status := 'KEY_REVOKED'}], none)
+        {ok, Payload}, hex_registry:decode_and_verify_signatures(With(15), names, SigningKeys)
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(With(16), names, SigningKeys)
     ),
     ok.
 
@@ -1449,6 +1474,15 @@ freshness_test(_Config) ->
     ?assertEqual(
         {error, {freshness_expired, 2000}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
+    ),
+
+    %% A header with more than 16 entries isn't checked
+    Entries = fun(Count) ->
+        iolist_to_binary(lists:join(<<", ">>, lists:duplicate(Count, Header)))
+    end,
+    ?assertEqual(ok, hex_registry:check_freshness(Entries(16), Hash, List, Opts)),
+    ?assertEqual(
+        {error, untrusted_freshness}, hex_registry:check_freshness(Entries(17), Hash, List, Opts)
     ),
 
     %% A signing key list without freshness keys turns the check off
