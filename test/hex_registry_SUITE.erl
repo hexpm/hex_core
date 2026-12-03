@@ -1068,12 +1068,20 @@ update_key_lists_rollback_test(_Config) ->
     ),
     ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, none, Opts#{min_version => 2})),
     %% Stored lists below min_version are dropped, so the stored signing key
-    %% list with version 5 doesn't count
+    %% list with version 5 doesn't count. Their keys still count for `revoked'
     Stored = V1#{signing := maps:get(signing, key_lists(5, [Root], [Intermediate], [Signing]))},
     ?assertEqual(
         {error, key_list_rollback}, hex_registry:update_key_lists(V2, Stored, Opts)
     ),
-    ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, Stored, Opts#{min_version => 2})),
+    ?assertMatch(
+        {ok, V2, #{revoked := false}},
+        hex_registry:update_key_lists(V2, Stored, Opts#{min_version => 2})
+    ),
+    OtherKeys = key_lists(2, [Root], [generate_key()], [Signing]),
+    ?assertMatch(
+        {ok, OtherKeys, #{revoked := true}},
+        hex_registry:update_key_lists(OtherKeys, Stored, Opts#{min_version => 2})
+    ),
 
     %% A stored signing key list that no usable intermediate key signed
     %% doesn't count for the rollback check
