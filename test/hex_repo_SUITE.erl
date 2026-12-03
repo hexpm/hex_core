@@ -468,14 +468,19 @@ freshness_test(_Config) ->
     end,
     Fresh = Config(#{<<"x-hex-freshness">> => Header, <<"etag">> => <<"\"a\"">>}),
 
-    %% A 200 gives the payload hash to keep with the cached entry
+    %% A 200 gives the payload hash and the freshness expiry to keep with the
+    %% cached entry
+    Expires = integer_to_binary(Now + 3600),
     {ok, {200, Headers, #{packages := [_]}}} = hex_repo:get_names(Fresh),
     ?assertEqual(HexHash, maps:get(<<"x-hex-payload-hash">>, Headers)),
+    ?assertEqual(Expires, maps:get(<<"x-hex-freshness-expires">>, Headers)),
     ?assertEqual(<<"\"a\"">>, maps:get(<<"etag">>, Headers)),
 
     %% A 304 is checked against the hash of the cached entry
     Cached = Fresh#{http_etag => <<"\"a\"">>, repo_payload_hash => HexHash},
-    ?assertMatch({ok, {304, _, _}}, hex_repo:get_names(Cached)),
+    ?assertMatch(
+        {ok, {304, #{<<"x-hex-freshness-expires">> := Expires}, _}}, hex_repo:get_names(Cached)
+    ),
     ?assertEqual(
         {error, untrusted_freshness}, hex_repo:get_names(Fresh#{http_etag => <<"\"a\"">>})
     ),
@@ -513,10 +518,9 @@ freshness_test(_Config) ->
     %% A signing key list without freshness keys needs no header, and the
     %% check is skipped without verification and without root keys
     #{key_lists := NoFreshness} = root_keys_fixture(1, Keys),
-    ?assertMatch(
-        {ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}},
-        hex_repo:get_names(Missing#{repo_key_lists => NoFreshness})
-    ),
+    {ok, {200, #{<<"x-hex-payload-hash">> := HexHash} = WithoutKeys, _}} =
+        hex_repo:get_names(Missing#{repo_key_lists => NoFreshness}),
+    ?assertNot(maps:is_key(<<"x-hex-freshness-expires">>, WithoutKeys)),
     ?assertMatch(
         {ok, {304, _, _}},
         hex_repo:get_names(Missing#{repo_key_lists => NoFreshness, http_etag => <<"\"a\"">>})
@@ -528,6 +532,20 @@ freshness_test(_Config) ->
     {ok, {200, FromServer, _}} = hex_repo:get_names(Sent#{repo_verify => false}),
     ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, FromServer)),
     ?assertMatch({ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}}, hex_repo:get_names(Sent)),
+    %% A freshness expiry that the repository sends is dropped too
+    Later = #{<<"x-hex-freshness-expires">> => <<"9999999999">>},
+    SentExpiry = Config(Later#{<<"x-hex-freshness">> => Header}),
+    ?assertMatch(
+        {ok, {200, #{<<"x-hex-freshness-expires">> := Expires}, _}}, hex_repo:get_names(SentExpiry)
+    ),
+    ?assertMatch(
+        {ok, {304, #{<<"x-hex-freshness-expires">> := Expires}, _}},
+        hex_repo:get_names(SentExpiry#{http_etag => <<"\"a\"">>, repo_payload_hash => HexHash})
+    ),
+    {ok, {304, NoFreshnessKeys, _}} = hex_repo:get_names(
+        (Config(Later))#{repo_key_lists => NoFreshness, http_etag => <<"\"a\"">>}
+    ),
+    ?assertNot(maps:is_key(<<"x-hex-freshness-expires">>, NoFreshnessKeys)),
     ?assertMatch(
         {ok, {304, _, _}},
         hex_repo:get_names(Missing#{repo_verify => false, http_etag => <<"\"a\"">>})
