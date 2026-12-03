@@ -628,11 +628,13 @@ gunzip_append(Output, Acc) when is_binary(Output) ->
 %% @private
 %% Anyone who passes a response on can add entries, and each one costs a
 %% verification
+freshness_entries(Header) when is_binary(Header) ->
+    case length(binary:split(Header, <<",">>, [global])) > ?MAX_SIGNATURES of
+        true -> [];
+        false -> parse_freshness(Header)
+    end;
 freshness_entries(Header) ->
-    case parse_freshness(Header) of
-        Entries when length(Entries) > ?MAX_SIGNATURES -> [];
-        Entries -> Entries
-    end.
+    parse_freshness(Header).
 
 %% @private
 parse_freshness(Header) when is_binary(Header) ->

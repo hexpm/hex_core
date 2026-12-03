@@ -23,6 +23,7 @@ all() ->
         key_lists_test,
         trusted_root_keys_test,
         too_many_signatures_test,
+        unknown_algorithm_test,
         update_key_lists_test,
         update_key_lists_rollback_test,
         update_key_lists_expiry_test,
@@ -832,6 +833,70 @@ trusted_root_keys_test(_Config) ->
     ?assertEqual([RevokedA], hex_registry:trusted_root_keys([RevokedA], none)),
     ok.
 
+%% A repository can add keys of an algorithm that this client doesn't
+%% implement and sign with them too
+unknown_algorithm_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Freshness = generate_key(),
+    Unknown = #{algorithm => 99, public_key => <<"a key">>, status => 'KEY_ACTIVE'},
+    Entry = #{key_id => crypto:hash(sha256, <<"a key">>), signature => <<"a signature">>},
+    AddEntry = fun(Gzipped, Message) ->
+        #{signatures := Signatures} =
+            Decoded = hex_pb_signed:decode_msg(zlib:gunzip(Gzipped), Message),
+        zlib:gzip(hex_pb_signed:encode_msg(Decoded#{signatures := [Entry | Signatures]}, Message))
+    end,
+    KeyLists = #{
+        intermediate => AddEntry(
+            hex_registry:build_intermediate_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    intermediate_keys => [Unknown | active_keys([Intermediate])],
+                    root_keys => [Unknown | active_keys([Root])]
+                },
+                [Root]
+            ),
+            'SignedKeys'
+        ),
+        signing => AddEntry(
+            hex_registry:build_signing_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    signing_keys => [Unknown | active_keys([Signing])],
+                    freshness_keys => [Unknown | active_keys([Freshness])]
+                },
+                [Intermediate]
+            ),
+            'SignedKeys'
+        )
+    },
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    ?assertMatch(
+        {ok, KeyLists, #{root_keys_retiring := false}},
+        hex_registry:update_key_lists(KeyLists, none, Opts)
+    ),
+    {ok, #{signing_keys := SigningList}} = hex_registry:unpack_key_lists(KeyLists, Opts),
+
+    Names = #{repository => <<"hexpm">>, packages => []},
+    File = AddEntry(hex_registry:build_names(Names, none, [Signing]), 'Signed'),
+    {ok, Payload} = hex_registry:decode_and_verify_signatures(
+        zlib:gunzip(File), names, SigningList
+    ),
+    ?assertEqual({ok, Names}, hex_registry:decode_names(Payload, <<"hexpm">>)),
+
+    Hash = crypto:hash(sha256, Payload),
+    Header = <<
+        "expires=2000; key=",
+        (string:lowercase(binary:encode_hex(maps:get(key_id, Entry))))/binary,
+        "; sig=YSBzaWduYXR1cmU=, ",
+        (hex_registry:build_freshness(Hash, 2000, [Freshness]))/binary
+    >>,
+    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, SigningList, #{now => 1000})),
+    ok.
+
 too_many_signatures_test(_Config) ->
     Key = generate_key(),
     SigningKeys = signing_keys([Key]),
@@ -1483,6 +1548,12 @@ freshness_test(_Config) ->
     ?assertEqual(ok, hex_registry:check_freshness(Entries(16), Hash, List, Opts)),
     ?assertEqual(
         {error, untrusted_freshness}, hex_registry:check_freshness(Entries(17), Hash, List, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(
+            <<(binary:copy(<<"garbage, ">>, 16))/binary, Header/binary>>, Hash, List, Opts
+        )
     ),
 
     %% A signing key list without freshness keys turns the check off
