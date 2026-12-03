@@ -29,6 +29,7 @@ all() ->
         min_signing_keys_version_test,
         update_key_lists_expiry_test,
         update_key_lists_revoked_test,
+        revoked_root_key_stays_revoked_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
         p384_test,
@@ -1215,6 +1216,68 @@ update_key_lists_expiry_test(_Config) ->
         {error, {key_list_expired, 10}},
         hex_registry:update_key_lists(Lists(10), none, Opts#{now => 10})
     ),
+    ok.
+
+%% A root key that the stored list revokes can't be left out or made usable
+%% again by a later list
+revoked_root_key_stays_revoked_test(_Config) ->
+    Root = generate_key(),
+    BackupRoot = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root, BackupRoot]), now => 1000},
+    [RootKey, BackupRootKey] = active_keys([Root, BackupRoot]),
+    Lists = fun(Version, RootKeys) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => Version,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                [Root]
+            ),
+            signing => hex_registry:build_signing_keys(
+                #{version => Version, expires_at => 2000, signing_keys => active_keys([Signing])},
+                [Intermediate]
+            )
+        }
+    end,
+    Revoked = BackupRootKey#{status := 'KEY_REVOKED'},
+    Stored = Lists(2, [RootKey, Revoked]),
+
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(3, [RootKey, Revoked]), Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey]), Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey, BackupRootKey]), Stored, Opts)
+    ),
+    %% Also when the stored lists are below min_version
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey]), Stored, Opts#{min_version => 3})
+    ),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(3, [RootKey, Revoked]), Stored, Opts#{min_version => 3}
+        )
+    ),
+    %% A root key that the client isn't configured with can be left out
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(3, [RootKey]), Stored, Opts#{root_keys := active_keys([Root])}
+        )
+    ),
+    %% A client without stored lists has nothing to compare with
+    ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Lists(3, [RootKey]), none, Opts)),
     ok.
 
 update_key_lists_revoked_test(_Config) ->

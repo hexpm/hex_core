@@ -336,7 +336,9 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %% Errors:
 %%
 %%   * `untrusted_key_list' - a list isn't signed by the keys trusted for
-%%     it, or by too few root keys, or can't be decoded
+%%     it, or by too few root keys, or can't be decoded, or the intermediate
+%%     key list doesn't keep a configured root key revoked that the stored
+%%     list revokes
 %%   * `key_list_rollback' - a list has a lower version than the stored one,
 %%     than `min_version', or, for the signing key list, than the
 %%     `min_signing_keys_version' of the intermediate key list
@@ -366,7 +368,7 @@ update_key_lists(
     try
         Threshold = root_threshold(Opts),
         Intermediate = newest_intermediate_keys(
-            Fetched, Stored, RootKeys, Threshold, MinVersion, Now
+            Fetched, Stored, stored_root_keys(Decoded), RootKeys, Threshold, MinVersion, Now
         ),
         Signing = newest_signing_keys(Fetched, Stored, Intermediate, Now),
         Info = maps:merge(
@@ -756,15 +758,14 @@ stored_key_lists(#{intermediate := _, signing := _} = Stored) ->
 %% The list has to verify with the root keys that the stored list trusts and
 %% with the ones that it trusts itself, which is what unpack_key_lists/2
 %% checks once the list is stored.
-newest_intermediate_keys(Fetched, Stored, RootKeys, Threshold, MinVersion, Now) ->
+%%
+%% `StoredRootKeys' is the stored intermediate key list also when it is below
+%% `MinVersion', so the root keys that it revokes stay revoked. `Stored' is
+%% `none' then, and only the versions aren't compared.
+newest_intermediate_keys(Fetched, Stored, StoredRootKeys, RootKeys, Threshold, MinVersion, Now) ->
     #{payload := Payload, list := #{version := Version, expires_at := ExpiresAt} = List} =
         Intermediate = decode_key_list(intermediate, Fetched),
-    StoredList =
-        case Stored of
-            none -> none;
-            #{intermediate := #{list := StoredList0}} -> StoredList0
-        end,
-    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
+    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredRootKeys), List),
     signers(intermediate_keys, Intermediate, Trusted) >= Threshold orelse
         throw({key_list_error, untrusted_key_list}),
     case Stored of
@@ -775,8 +776,32 @@ newest_intermediate_keys(Fetched, Stored, RootKeys, Threshold, MinVersion, Now) 
             Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
                 throw({key_list_error, key_list_conflict})
     end,
+    keeps_revoked_root_keys(RootKeys, StoredRootKeys, List) orelse
+        throw({key_list_error, untrusted_key_list}),
     ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
     List.
+
+%% @private
+stored_root_keys(none) -> none;
+stored_root_keys(#{intermediate := #{list := List}}) -> List.
+
+%% @private
+%% A configured root key that the stored list revokes stays revoked. A
+%% fetched list that leaves the key out, or lists it as usable, would make a
+%% client trust it again.
+keeps_revoked_root_keys(_RootKeys, none, _List) ->
+    true;
+keeps_revoked_root_keys(RootKeys, StoredList, List) ->
+    Configured = [PublicKey || #{public_key := PublicKey} <- RootKeys],
+    Revoked = fun(Keys) ->
+        [
+            PublicKey
+         || #{public_key := PublicKey} = Key <- Keys,
+            not usable_root_key(Key),
+            lists:member(PublicKey, Configured)
+        ]
+    end,
+    Revoked(maps:get(root_keys, StoredList, [])) -- Revoked(maps:get(root_keys, List, [])) =:= [].
 
 %% @private
 %% A stored signing key list only counts for the rollback check when a
