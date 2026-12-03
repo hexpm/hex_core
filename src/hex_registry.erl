@@ -337,7 +337,8 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %%   * `untrusted_key_list' - a list isn't signed by the keys trusted for
 %%     it, or by too few root keys, or can't be decoded
 %%   * `key_list_rollback' - a list has a lower version than the stored one,
-%%     or than `min_version'
+%%     than `min_version', or, for the signing key list, than the
+%%     `min_signing_keys_version' of the intermediate key list
 %%   * `key_list_conflict' - a list has the version of the stored one and
 %%     different contents
 %%   * `{key_list_expired, ExpiresAt}' - a list is expired
@@ -398,6 +399,7 @@ unpack_key_lists(#{intermediate := _, signing := _} = KeyLists, #{root_keys := R
         ),
         Signing = decode_key_list(signing, KeyLists),
         #{list := SigningList} = Signing,
+        check_min_signing_keys_version(SigningList, IntermediateList),
         IntermediateKeys = usable_keys(maps:get(intermediate_keys, IntermediateList, [])),
         verify_key_list(signing_keys, Signing, IntermediateKeys, 1, Now),
         {ok, #{intermediate_keys => IntermediateList, signing_keys => SigningList}}
@@ -774,6 +776,7 @@ newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
     Keys = usable_keys(maps:get(intermediate_keys, IntermediateList, [])),
     signed_key_list(signing_keys, Signing, Keys) orelse
         throw({key_list_error, untrusted_key_list}),
+    check_min_signing_keys_version(List, IntermediateList),
     case Stored of
         #{
             signing := #{payload := StoredPayload, list := #{version := StoredVersion}} =
@@ -794,6 +797,18 @@ newest_signing_keys(Fetched, Stored, IntermediateList, Now) ->
     ExpiresAt > Now + ?SIGNING_KEYS_MAX_VALIDITY andalso
         throw({key_list_error, {key_list_expiry_too_far, ExpiresAt}}),
     List.
+
+%% @private
+%% The lowest version of the signing key list that the intermediate key list
+%% allows. It doesn't depend on a stored list, so it also holds after the
+%% intermediate key that signed the stored list is revoked.
+check_min_signing_keys_version(#{version := Version}, IntermediateList) ->
+    case maps:get(min_signing_keys_version, IntermediateList, 0) of
+        MinVersion when is_integer(MinVersion), Version < MinVersion ->
+            throw({key_list_error, key_list_rollback});
+        _ ->
+            ok
+    end.
 
 %% @private
 verify_key_list(KeyList, #{list := #{expires_at := ExpiresAt}} = Decoded, Keys, Threshold, Now) ->
