@@ -30,7 +30,8 @@
 %% Examples:
 %%
 %% ```
-%% > hex_repo:get_names(hex_core:default_config()).
+%% > Config = (hex_core:default_config())#{repo_key_lists => KeyLists},
+%% > hex_repo:get_names(Config).
 %% {ok,{200, ...,
 %%      #{packages => [
 %%            #{name => <<"package1">>},
@@ -72,7 +73,8 @@ get_versions(Config) when is_map(Config) ->
 %% Examples:
 %%
 %% ```
-%% > hex_repo:get_package(hex_core:default_config(), <<"package1">>).
+%% > Config = (hex_core:default_config())#{repo_key_lists => KeyLists},
+%% > hex_repo:get_package(Config, <<"package1">>).
 %% {ok, {200, ...,
 %%       #{name => <<"package1">>,
 %%         releases => [
@@ -104,7 +106,9 @@ get_package(Config, Name) when is_binary(Name) and is_map(Config) ->
 %% Examples:
 %%
 %% ```
-%% > Config = (hex_core:default_config())#{repo_organization => <<"myorg">>},
+%% > Config = (hex_core:default_config())#{
+%%       repo_organization => <<"myorg">>, repo_key_lists => KeyLists
+%%   },
 %% > hex_repo:get_policy(Config, <<"strict-prod">>).
 %% {ok, {200, ...,
 %%       #{repository => <<"myorg">>,

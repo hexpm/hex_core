@@ -12,7 +12,10 @@
     http_adapter => {hex_http_test, ?DEFAULT_HTTP_ADAPTER_CONFIG},
     http_user_agent_fragment => <<"(test)">>,
     repo_url => <<"https://repo.test">>,
-    repo_public_key => ct:get_config({ssl_certs, test_pub})
+    repo_public_key => ct:get_config({ssl_certs, test_pub}),
+    repo_root_keys => undefined,
+    repo_root_threshold => 1,
+    repo_min_key_list_version => 0
 }).
 % -define(CONFIG, hex_core:default_config()).
 
@@ -38,6 +41,7 @@ all() ->
         root_keys_test,
         root_keys_organization_test,
         root_keys_p384_test,
+        default_root_keys_test,
         freshness_test,
         repo_org_not_set,
         fingerprint_test,
@@ -377,6 +381,31 @@ root_keys_organization_test(_Config) ->
         {ok, {200, _, #{name := <<"strict">>}}},
         hex_repo:get_policy(Config#{repo_key_lists => Updated}, <<"strict">>)
     ),
+    ok.
+
+default_root_keys_test(_Config) ->
+    #{
+        repo_public_key := undefined,
+        repo_root_keys := [_, _] = RootKeys,
+        repo_root_threshold := 2,
+        repo_min_key_list_version := 1
+    } = hex_core:default_config(),
+    [
+        begin
+            [{'SubjectPublicKeyInfo', Der, not_encrypted}] = public_key:pem_decode(RootKey),
+            ?assertEqual(
+                {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384'}, hex_registry:public_key_algorithm(Der)
+            )
+        end
+     || RootKey <- RootKeys
+    ],
+
+    %% Key lists that the default root keys didn't sign
+    #{key_lists := KeyLists} = root_keys_fixture(1),
+    Config = (key_lists_config(KeyLists))#{
+        repo_root_keys => RootKeys, repo_root_threshold => 2, repo_min_key_list_version => 1
+    },
+    ?assertEqual({error, untrusted_key_list}, hex_repo:update_key_lists(Config)),
     ok.
 
 root_keys_p384_test(_Config) ->

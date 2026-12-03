@@ -13,7 +13,10 @@
     api_url => <<"https://api.test">>,
     repo_url => <<"https://repo.test">>,
     repo_name => <<"hexpm">>,
-    repo_public_key => ct:get_config({ssl_certs, test_pub})
+    repo_public_key => ct:get_config({ssl_certs, test_pub}),
+    repo_root_keys => undefined,
+    repo_root_threshold => 1,
+    repo_min_key_list_version => 0
 }).
 
 -define(GITHUB_OIDC_ENV_VARS, [
