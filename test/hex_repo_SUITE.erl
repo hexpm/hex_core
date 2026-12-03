@@ -532,6 +532,10 @@ freshness_test(_Config) ->
     {ok, {200, FromServer, _}} = hex_repo:get_names(Sent#{repo_verify => false}),
     ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, FromServer)),
     ?assertMatch({ok, {200, #{<<"x-hex-payload-hash">> := HexHash}, _}}, hex_repo:get_names(Sent)),
+    {ok, {304, NotModified, _}} = hex_repo:get_names(Sent#{
+        http_etag => <<"\"a\"">>, repo_payload_hash => HexHash
+    }),
+    ?assertNot(maps:is_key(<<"x-hex-payload-hash">>, NotModified)),
     %% A freshness expiry that the repository sends is dropped too
     Later = #{<<"x-hex-freshness-expires">> => <<"9999999999">>},
     SentExpiry = Config(Later#{<<"x-hex-freshness">> => Header}),
