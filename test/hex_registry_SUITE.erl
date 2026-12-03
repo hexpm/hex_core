@@ -30,6 +30,7 @@ all() ->
         update_key_lists_expiry_test,
         update_key_lists_revoked_test,
         revoked_root_key_stays_revoked_test,
+        public_key_encoding_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
         p384_test,
@@ -1293,6 +1294,105 @@ revoked_root_key_stays_revoked_test(_Config) ->
     ),
     %% A client without stored lists has nothing to compare with
     ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Lists(3, [RootKey]), none, Opts)),
+    ok.
+
+%% A key is accepted as DER with a named curve and the uncompressed point
+%% only, so one key has one `public_key'
+public_key_encoding_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    Compressed = fun(PrivateKey) ->
+        #'ECPrivateKey'{publicKey = <<4, X:32/binary, Y:32/binary>>, parameters = Parameters} =
+            PrivateKey,
+        Point = #'ECPoint'{point = <<(2 + (binary:last(Y) band 1)), X/binary>>},
+        {'SubjectPublicKeyInfo', Der, not_encrypted} =
+            public_key:pem_entry_encode('SubjectPublicKeyInfo', {Point, Parameters}),
+        Der
+    end,
+    Key = fun(PublicKey, Status) ->
+        #{
+            algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+            public_key => PublicKey,
+            status => Status
+        }
+    end,
+
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256'},
+        hex_registry:public_key_algorithm(hex_registry:public_key_der(Root))
+    ),
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384'},
+        hex_registry:public_key_algorithm(
+            hex_registry:public_key_der(public_key:generate_key({namedCurve, secp384r1}))
+        )
+    ),
+    ?assertEqual(error, hex_registry:public_key_algorithm(Compressed(Root))),
+
+    %% A signature doesn't verify with the key in another encoding
+    Names = #{repository => <<"hexpm">>, packages => []},
+    {ok, Signed} = hex_registry:gunzip(hex_registry:build_names(Names, none, [Signing]), infinity),
+    ?assertMatch(
+        {ok, _},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([Signing]))
+    ),
+    #{signatures := [Signature]} = SignedMessage = hex_pb_signed:decode_msg(Signed, 'Signed'),
+    CompressedSigned = hex_pb_signed:encode_msg(
+        SignedMessage#{
+            signatures := [Signature#{key_id := crypto:hash(sha256, Compressed(Signing))}]
+        },
+        'Signed'
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(
+            CompressedSigned,
+            names,
+            (signing_keys([]))#{signing_keys => [Key(Compressed(Signing), 'KEY_ACTIVE')]}
+        )
+    ),
+
+    %% An intermediate key list can't name a root key in another encoding
+    Lists = fun(RootKeys) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                [Root]
+            ),
+            signing => hex_registry:build_signing_keys(
+                #{version => 1, expires_at => 2000, signing_keys => active_keys([Signing])},
+                [Intermediate]
+            )
+        }
+    end,
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(active_keys([Root])), none, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(
+            Lists(active_keys([Root]) ++ [Key(Compressed(Root), 'KEY_REVOKED')]), none, Opts
+        )
+    ),
+    %% A key of an algorithm that the client doesn't know is skipped
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(
+                active_keys([Root]) ++
+                    [#{public_key => <<"a key of another algorithm">>, status => 'KEY_ACTIVE'}]
+            ),
+            none,
+            Opts
+        )
+    ),
     ok.
 
 update_key_lists_revoked_test(_Config) ->

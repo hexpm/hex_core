@@ -86,6 +86,16 @@
 %% valid for longer than such a list
 -define(FRESHNESS_MAX_VALIDITY, ?SIGNING_KEYS_MAX_VALIDITY).
 -define(MAX_SIGNATURES, 16).
+%% A DER-encoded SubjectPublicKeyInfo of a P-256 or P-384 key up to the
+%% coordinates of the uncompressed point
+-define(P256_PUBLIC_KEY,
+    <<16#30, 16#59, 16#30, 16#13, 6, 7, 16#2A, 16#86, 16#48, 16#CE, 16#3D, 2, 1, 6, 8, 16#2A, 16#86,
+        16#48, 16#CE, 16#3D, 3, 1, 7, 3, 16#42, 0, 4>>
+).
+-define(P384_PUBLIC_KEY,
+    <<16#30, 16#76, 16#30, 16#10, 6, 7, 16#2A, 16#86, 16#48, 16#CE, 16#3D, 2, 1, 6, 5, 16#2B, 16#81,
+        4, 0, 16#22, 3, 16#62, 0, 4>>
+).
 
 %%====================================================================
 %% API functions
@@ -343,7 +353,8 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %%   * `untrusted_key_list' - a list isn't signed by the keys trusted for
 %%     it, or by too few root keys, or can't be decoded, or the intermediate
 %%     key list doesn't keep a configured root key revoked that the stored
-%%     list revokes
+%%     list revokes, or has a root key of an ECDSA algorithm in another
+%%     encoding than DER with a named curve and the uncompressed point
 %%   * `key_list_rollback' - a list has a lower version than the stored one,
 %%     than `min_version', or, for the signing key list, than the
 %%     `min_signing_keys_version' of the intermediate key list
@@ -589,9 +600,26 @@ public_key_der(#'ECPrivateKey'{parameters = {namedCurve, Curve} = Parameters} = 
 -spec public_key_algorithm(binary()) ->
     {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256' | 'KEY_ALGORITHM_ECDSA_P384_SHA384'} | error.
 public_key_algorithm(PublicKey) ->
+    case ec_public_key(PublicKey) of
+        {ok, Algorithm, _Key} -> {ok, Algorithm};
+        error -> error
+    end.
+
+%% @private
+%% Keys are compared by their `public_key' bytes, so a key is accepted in one
+%% encoding only: DER with a named curve and the uncompressed point, which is
+%% a fixed prefix followed by the two coordinates.
+ec_public_key(<<Prefix:27/binary, _:64/binary>> = PublicKey) when Prefix =:= ?P256_PUBLIC_KEY ->
+    decode_ec_public_key(PublicKey, 'KEY_ALGORITHM_ECDSA_P256_SHA256');
+ec_public_key(<<Prefix:24/binary, _:96/binary>> = PublicKey) when Prefix =:= ?P384_PUBLIC_KEY ->
+    decode_ec_public_key(PublicKey, 'KEY_ALGORITHM_ECDSA_P384_SHA384');
+ec_public_key(_PublicKey) ->
+    error.
+
+%% @private
+decode_ec_public_key(PublicKey, Algorithm) ->
     try public_key:pem_entry_decode({'SubjectPublicKeyInfo', PublicKey, not_encrypted}) of
-        {#'ECPoint'{}, {namedCurve, ?'secp256r1'}} -> {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256'};
-        {#'ECPoint'{}, {namedCurve, ?'secp384r1'}} -> {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384'};
+        {#'ECPoint'{}, {namedCurve, _}} = Key -> {ok, Algorithm, Key};
         _ -> error
     catch
         error:_ -> error
@@ -906,10 +934,24 @@ decode_key_list(Name, KeyLists) ->
                 signing -> decode_signing_keys(Payload)
             end,
         true = is_integer(Version) andalso is_integer(ExpiresAt),
+        %% A root key in another encoding wouldn't match the configured key
+        %% that its status is for
+        true = lists:all(fun root_key_encoding/1, maps:get(root_keys, List, [])),
         #{payload => Payload, signatures => Signatures, list => List}
     catch
         error:_ -> throw({key_list_error, untrusted_key_list})
     end.
+
+%% @private
+%% A root key that names one of the ECDSA algorithms is a key of it in the
+%% accepted encoding. A key of another algorithm is skipped.
+root_key_encoding(#{algorithm := Algorithm, public_key := PublicKey}) when
+    Algorithm =:= 'KEY_ALGORITHM_ECDSA_P256_SHA256';
+    Algorithm =:= 'KEY_ALGORITHM_ECDSA_P384_SHA384'
+->
+    public_key_algorithm(PublicKey) =:= {ok, Algorithm};
+root_key_encoding(_Key) ->
+    true.
 
 %% @private
 revoked(none, _Intermediate, _Signing) ->
@@ -1070,12 +1112,12 @@ valid_signature(_Message, _Signature, _Key) ->
 %% The key has to be on the curve of its algorithm
 ecdsa_verify(Message, Signature, PublicKey, Algorithm) ->
     try
-        case public_key:pem_entry_decode({'SubjectPublicKeyInfo', PublicKey, not_encrypted}) of
-            {#'ECPoint'{}, {namedCurve, ?'secp256r1'}} = ECPublicKey when
+        case ec_public_key(PublicKey) of
+            {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256', ECPublicKey} when
                 Algorithm =:= 'KEY_ALGORITHM_ECDSA_P256_SHA256'
             ->
                 public_key:verify(Message, sha256, Signature, ECPublicKey);
-            {#'ECPoint'{}, {namedCurve, ?'secp384r1'}} = ECPublicKey when
+            {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384', ECPublicKey} when
                 Algorithm =:= 'KEY_ALGORITHM_ECDSA_P384_SHA384'
             ->
                 public_key:verify(Message, sha384, Signature, ECPublicKey);
