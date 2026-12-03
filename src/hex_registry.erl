@@ -565,11 +565,17 @@ decode_signed(Signed) ->
 %% @private
 -spec decode_and_verify_signed(binary(), public_key()) -> {ok, binary()} | {error, term()}.
 decode_and_verify_signed(Signed, PublicKey) ->
-    #{payload := Payload, signature := Signature} = decode_signed(Signed),
-    case verify(Payload, Signature, PublicKey) of
-        true -> {ok, Payload};
-        false -> {error, bad_signature};
-        {error, Reason} -> {error, Reason}
+    try decode_signed(Signed) of
+        #{payload := Payload, signature := Signature} ->
+            case verify(Payload, Signature, PublicKey) of
+                true -> {ok, Payload};
+                false -> {error, bad_signature};
+                {error, Reason} -> {error, Reason}
+            end;
+        _ ->
+            {error, bad_signature}
+    catch
+        error:{gpb_error, _} -> {error, bad_signature}
     end.
 
 %% @doc

@@ -31,6 +31,7 @@ all() ->
         update_key_lists_revoked_test,
         revoked_root_key_stays_revoked_test,
         public_key_encoding_test,
+        unpack_without_rsa_signature_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
         p384_test,
@@ -1392,6 +1393,23 @@ public_key_encoding_test(_Config) ->
             none,
             Opts
         )
+    ),
+    ok.
+
+%% A resource without an RSA signature, or one that isn't a `Signed' message,
+%% isn't signed for a client with a single public key
+unpack_without_rsa_signature_test(_Config) ->
+    TestPublicKey = ct:get_config({ssl_certs, test_pub}),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(
+            hex_registry:build_names(Names, none, [generate_key()]), <<"hexpm">>, TestPublicKey
+        )
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(zlib:gzip(<<"garbage">>), <<"hexpm">>, TestPublicKey)
     ),
     ok.
 
