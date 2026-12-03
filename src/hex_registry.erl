@@ -327,8 +327,9 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %% `Fetched' and `Stored' hold the files `keys/intermediate' and
 %% `keys/signing' as the repository serves them. `Stored' is `none' for a
 %% client without stored lists. Stored lists whose intermediate key list
-%% can't be decoded or has a version below `min_version' count as `none', and
-%% a stored signing key list that can't be decoded isn't used.
+%% can't be decoded count as `none', and a stored signing key list that can't
+%% be decoded isn't used. The versions of stored lists whose intermediate key
+%% list has a version below `min_version' aren't compared.
 %%
 %% Options:
 %%
