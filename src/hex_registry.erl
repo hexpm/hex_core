@@ -757,23 +757,25 @@ stored_key_lists(#{intermediate := _, signing := _} = Stored) ->
 %% with the ones that it trusts itself, which is what unpack_key_lists/2
 %% checks once the list is stored.
 newest_intermediate_keys(Fetched, Stored, RootKeys, Threshold, MinVersion, Now) ->
-    #{payload := Payload, list := #{version := Version} = List} =
+    #{payload := Payload, list := #{version := Version, expires_at := ExpiresAt} = List} =
         Intermediate = decode_key_list(intermediate, Fetched),
+    StoredList =
+        case Stored of
+            none -> none;
+            #{intermediate := #{list := StoredList0}} -> StoredList0
+        end,
+    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
+    signers(intermediate_keys, Intermediate, Trusted) >= Threshold orelse
+        throw({key_list_error, untrusted_key_list}),
     case Stored of
         none ->
-            Version < MinVersion andalso throw({key_list_error, key_list_rollback}),
-            StoredList = none;
-        #{
-            intermediate := #{
-                payload := StoredPayload, list := #{version := StoredVersion} = StoredList
-            }
-        } ->
+            Version < MinVersion andalso throw({key_list_error, key_list_rollback});
+        #{intermediate := #{payload := StoredPayload, list := #{version := StoredVersion}}} ->
             Version < StoredVersion andalso throw({key_list_error, key_list_rollback}),
             Version =:= StoredVersion andalso Payload =/= StoredPayload andalso
                 throw({key_list_error, key_list_conflict})
     end,
-    Trusted = trusted_root_keys(trusted_root_keys(RootKeys, StoredList), List),
-    verify_key_list(intermediate_keys, Intermediate, Trusted, Threshold, Now),
+    ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
     List.
 
 %% @private

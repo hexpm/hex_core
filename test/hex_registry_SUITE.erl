@@ -1061,6 +1061,11 @@ update_key_lists_rollback_test(_Config) ->
         hex_registry:update_key_lists(V2, V2#{signing := <<"garbage">>}, Opts)
     ),
 
+    %% A list that the root keys didn't sign gets that error whatever its
+    %% version is
+    Unsigned = key_lists(1, [generate_key()], [Intermediate], [Signing]),
+    ?assertEqual({error, untrusted_key_list}, hex_registry:update_key_lists(Unsigned, V2, Opts)),
+
     %% min_version
     ?assertEqual(
         {error, key_list_rollback},
