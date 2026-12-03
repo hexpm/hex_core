@@ -894,7 +894,9 @@ unknown_algorithm_test(_Config) ->
         "; sig=YSBzaWduYXR1cmU=, ",
         (hex_registry:build_freshness(Hash, 2000, [Freshness]))/binary
     >>,
-    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, SigningList, #{now => 1000})),
+    ?assertEqual(
+        {ok, 2000}, hex_registry:check_freshness(Header, Hash, SigningList, #{now => 1000})
+    ),
     ok.
 
 too_many_signatures_test(_Config) ->
@@ -1534,8 +1536,8 @@ freshness_test(_Config) ->
     Header = hex_registry:build_freshness(Hash, 2000, [Key]),
     Opts = #{now => 1000},
 
-    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, Opts)),
-    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, #{now => 1999})),
+    ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, Opts)),
+    ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, #{now => 1999})),
     ?assertEqual(
         {error, {freshness_expired, 2000}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
@@ -1545,7 +1547,7 @@ freshness_test(_Config) ->
     Entries = fun(Count) ->
         iolist_to_binary(lists:join(<<", ">>, lists:duplicate(Count, Header)))
     end,
-    ?assertEqual(ok, hex_registry:check_freshness(Entries(16), Hash, List, Opts)),
+    ?assertEqual({ok, 2000}, hex_registry:check_freshness(Entries(16), Hash, List, Opts)),
     ?assertEqual(
         {error, untrusted_freshness}, hex_registry:check_freshness(Entries(17), Hash, List, Opts)
     ),
@@ -1558,8 +1560,8 @@ freshness_test(_Config) ->
 
     %% A signing key list without freshness keys turns the check off
     NoKeys = signing_keys([generate_key()]),
-    ?assertEqual(ok, hex_registry:check_freshness(undefined, Hash, NoKeys, Opts)),
-    ?assertEqual(ok, hex_registry:check_freshness(<<"garbage">>, Hash, NoKeys, Opts)),
+    ?assertEqual({ok, undefined}, hex_registry:check_freshness(undefined, Hash, NoKeys, Opts)),
+    ?assertEqual({ok, undefined}, hex_registry:check_freshness(<<"garbage">>, Hash, NoKeys, Opts)),
 
     %% A missing header and one that can't be decoded
     ?assertEqual(
@@ -1598,7 +1600,7 @@ freshness_test(_Config) ->
         hex_registry:check_freshness(Header, Hash, BySigningKey, Opts)
     ),
     ?assertEqual(
-        ok,
+        {ok, 2000},
         hex_registry:check_freshness(
             hex_registry:build_freshness(Hash, 2000, [OtherKey, Key]), Hash, List, Opts
         )
@@ -1648,7 +1650,7 @@ freshness_test(_Config) ->
     %% Parameters in another order, with other spacing and with one that
     %% isn't known
     Reordered = <<"sig = ", Sig/binary, " ;v=1;key=", KeyId/binary, ";\texpires=2000">>,
-    ?assertEqual(ok, hex_registry:check_freshness(Reordered, Hash, List, Opts)),
+    ?assertEqual({ok, 2000}, hex_registry:check_freshness(Reordered, Hash, List, Opts)),
 
     %% Entries that can't be parsed are skipped, and one entry that counts is
     %% enough
@@ -1659,7 +1661,7 @@ freshness_test(_Config) ->
                 hex_registry:check_freshness(Bad, Hash, List, Opts)
             ),
             Both = <<Bad/binary, ", ", Header/binary>>,
-            ?assertEqual(ok, hex_registry:check_freshness(Both, Hash, List, Opts))
+            ?assertEqual({ok, 2000}, hex_registry:check_freshness(Both, Hash, List, Opts))
         end,
         [
             <<>>,
@@ -1682,7 +1684,8 @@ freshness_test(_Config) ->
     %% the error has the latest expiry when all are expired
     Old = hex_registry:build_freshness(Hash, 500, [Key]),
     ?assertEqual(
-        ok, hex_registry:check_freshness(<<Old/binary, ", ", Header/binary>>, Hash, List, Opts)
+        {ok, 2000},
+        hex_registry:check_freshness(<<Old/binary, ", ", Header/binary>>, Hash, List, Opts)
     ),
     ?assertEqual(
         {error, {freshness_expired, 2000}},
@@ -1725,7 +1728,7 @@ freshness_vector_test(_Config) ->
     Hash = binary:decode_hex(
         <<"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08">>
     ),
-    ?assertEqual(ok, hex_registry:check_freshness(Header, Hash, List, #{now => 1000})),
+    ?assertEqual({ok, 87400}, hex_registry:check_freshness(Header, Hash, List, #{now => 1000})),
     ?assertEqual(
         {error, {freshness_expired, 87400}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 87400})
