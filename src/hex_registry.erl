@@ -80,6 +80,11 @@
 
 %% A signing key list can expire at most this many seconds from now
 -define(SIGNING_KEYS_MAX_VALIDITY, 60 * 24 * 60 * 60).
+%% An intermediate key list can expire at most this many seconds from now
+-define(INTERMEDIATE_KEYS_MAX_VALIDITY, 400 * 24 * 60 * 60).
+%% A freshness key is named by a signing key list, so a freshness entry isn't
+%% valid for longer than such a list
+-define(FRESHNESS_MAX_VALIDITY, ?SIGNING_KEYS_MAX_VALIDITY).
 -define(MAX_SIGNATURES, 16).
 
 %%====================================================================
@@ -346,7 +351,8 @@ trusted_root_keys(ConfiguredRootKeys, #{root_keys := StoredRootKeys}) ->
 %%     different contents
 %%   * `{key_list_expired, ExpiresAt}' - a list is expired
 %%   * `{key_list_expiry_too_far, ExpiresAt}' - the signing key list expires
-%%     more than 60 days from now
+%%     more than 60 days from now, or the intermediate key list more than 400
+%%     days from now
 -spec update_key_lists(key_lists(), key_lists() | none, key_lists_opts()) ->
     {ok, key_lists(), #{
         revoked := boolean(),
@@ -456,7 +462,8 @@ build_freshness(PayloadHash, ExpiresAt, FreshnessKeys) ->
 %% then.
 %%
 %% An entry of the header counts when a usable freshness key signed it for
-%% the payload hash. Entries that can't be parsed are skipped.
+%% the payload hash and it expires at most 60 days from now. Entries that
+%% can't be parsed are skipped.
 %%
 %% Options:
 %%
@@ -481,6 +488,7 @@ check_freshness(Header, PayloadHash, SigningKeys, Opts) ->
             Valid = [
                 ExpiresAt
              || #{expires := ExpiresAt} = Entry <- freshness_entries(Header),
+                ExpiresAt =< Now + ?FRESHNESS_MAX_VALIDITY,
                 valid_freshness_entry(Entry, PayloadHash, Keys)
             ],
             case Valid of
@@ -779,6 +787,8 @@ newest_intermediate_keys(Fetched, Stored, StoredRootKeys, RootKeys, Threshold, M
     keeps_revoked_root_keys(RootKeys, StoredRootKeys, List) orelse
         throw({key_list_error, untrusted_key_list}),
     ExpiresAt =< Now andalso throw({key_list_error, {key_list_expired, ExpiresAt}}),
+    ExpiresAt > Now + ?INTERMEDIATE_KEYS_MAX_VALIDITY andalso
+        throw({key_list_error, {key_list_expiry_too_far, ExpiresAt}}),
     List.
 
 %% @private

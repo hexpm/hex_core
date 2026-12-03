@@ -1197,7 +1197,7 @@ update_key_lists_expiry_test(_Config) ->
     LongIntermediate = hex_registry:build_intermediate_keys(
         #{
             version => 1,
-            expires_at => 1000 * Day,
+            expires_at => 400 * Day,
             intermediate_keys => active_keys([Intermediate]),
             root_keys => active_keys([Root])
         },
@@ -1211,10 +1211,25 @@ update_key_lists_expiry_test(_Config) ->
         {error, {key_list_expiry_too_far, 60 * Day + 1}},
         hex_registry:update_key_lists(Lists(60 * Day + 1), none, Opts#{now => 0})
     ),
-    %% The intermediate key list has no such limit
     ?assertEqual(
         {error, {key_list_expired, 10}},
         hex_registry:update_key_lists(Lists(10), none, Opts#{now => 10})
+    ),
+    %% The intermediate key list expires at most 400 days from now
+    TooLong = hex_registry:build_intermediate_keys(
+        #{
+            version => 1,
+            expires_at => 400 * Day + 1,
+            intermediate_keys => active_keys([Intermediate]),
+            root_keys => active_keys([Root])
+        },
+        [Root]
+    ),
+    ?assertEqual(
+        {error, {key_list_expiry_too_far, 400 * Day + 1}},
+        hex_registry:update_key_lists(
+            #{intermediate => TooLong, signing => Signed(60 * Day)}, none, Opts#{now => 0}
+        )
     ),
     ok.
 
@@ -1683,6 +1698,20 @@ freshness_test(_Config) ->
 
     ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, Opts)),
     ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, #{now => 1999})),
+    %% An entry that expires more than 60 days from now doesn't count
+    MaxValidity = 60 * 24 * 60 * 60,
+    ?assertEqual(
+        {ok, 1000 + MaxValidity},
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1000 + MaxValidity, [Key]), Hash, List, Opts
+        )
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1001 + MaxValidity, [Key]), Hash, List, Opts
+        )
+    ),
     ?assertEqual(
         {error, {freshness_expired, 2000}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
