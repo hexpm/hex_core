@@ -9,6 +9,8 @@
 %%
 %% * `http_options' - a list of HTTP options, defaults to `[]'. See
 %%   {@link httpc:request/5} for a list of available HTTP options. Without
+%%   a `connect_timeout' option a connection attempt fails after 15 seconds,
+%%   and without a `timeout' option a request fails after 5 minutes. Without
 %%   an `{ssl, SslOpts}' option, HTTPS requests verify the server certificate
 %%   against the CA certificates from `public_key:cacerts_get/0', and fail with
 %%   `{error, {cacerts_unavailable, Reason}}' when those can't be loaded,
@@ -18,10 +20,12 @@
 -behaviour(hex_http).
 -export([request/5, request_to_file/6]).
 -ifdef(TEST).
--export([http_options/3]).
+-export([http_options/3, httpc_options/1]).
 -endif.
 
 -define(REDIRECTS, 3).
+-define(CONNECT_TIMEOUT, 15000).
+-define(TIMEOUT, 300000).
 
 %%====================================================================
 %% API functions
@@ -158,8 +162,11 @@ default_port(<<"http">>) -> 80;
 default_port(_Scheme) -> undefined.
 
 %% @private
-httpc_options(HTTPOptions) ->
-    [{autoredirect, false} | proplists:delete(autoredirect, HTTPOptions)].
+httpc_options(HTTPOptions0) ->
+    HTTPOptions = [{autoredirect, false} | proplists:delete(autoredirect, HTTPOptions0)],
+    Defaults = [{connect_timeout, ?CONNECT_TIMEOUT}, {timeout, ?TIMEOUT}],
+    HTTPOptions ++
+        [Default || {Key, _} = Default <- Defaults, not proplists:is_defined(Key, HTTPOptions)].
 
 %% @private
 %% httpc streams 200/206 responses as messages and returns non-2xx as

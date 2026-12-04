@@ -12,6 +12,8 @@ all() ->
         redirect_not_followed_for_delete,
         redirect_limit,
         request_to_file_follows_redirect,
+        default_timeouts,
+        request_timeout,
         http_options_without_cacerts,
         http_options_with_cacerts,
         request_rejects_untrusted_certificate,
@@ -172,6 +174,31 @@ request_to_file_follows_redirect(Config) ->
     _ = received(origin),
     nomatch = binary:match(received(target), <<"secret">>),
     ok.
+
+default_timeouts(_Config) ->
+    Defaults = hex_http_httpc:httpc_options([]),
+    15000 = proplists:get_value(connect_timeout, Defaults),
+    300000 = proplists:get_value(timeout, Defaults),
+
+    Options = hex_http_httpc:httpc_options([{timeout, 1000}, {connect_timeout, infinity}]),
+    1000 = proplists:get_value(timeout, Options),
+    infinity = proplists:get_value(connect_timeout, Options),
+    ok.
+
+request_timeout(Config) ->
+    PrivDir = proplists:get_value(priv_dir, Config),
+    Filename = filename:join(PrivDir, "download_timeout"),
+    AdapterConfig = #{http_options => [{timeout, 200}]},
+    {ok, ListenSock} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(ListenSock),
+
+    {error, timeout} =
+        hex_http_httpc:request(get, uri(Port, "/a"), #{}, undefined, AdapterConfig),
+    {error, timeout} =
+        hex_http_httpc:request_to_file(
+            get, uri(Port, "/a"), #{}, undefined, Filename, AdapterConfig
+        ),
+    gen_tcp:close(ListenSock).
 
 credentials() ->
     #{
