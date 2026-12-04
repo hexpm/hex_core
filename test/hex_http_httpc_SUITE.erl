@@ -7,6 +7,11 @@ all() ->
         request_to_file_returns_headers,
         request_to_file_streams_large_body,
         request_to_file_returns_error_status,
+        redirect_to_another_origin_drops_credentials,
+        redirect_to_same_origin_keeps_credentials,
+        redirect_not_followed_for_delete,
+        redirect_limit,
+        request_to_file_follows_redirect,
         http_options_without_cacerts,
         http_options_with_cacerts,
         request_rejects_untrusted_certificate,
@@ -103,6 +108,126 @@ request_to_file_streams_large_body(Config) ->
         error(server_timeout)
     end,
     gen_tcp:close(ListenSock).
+
+redirect_to_another_origin_drops_credentials(_Config) ->
+    Target = start_server(target, [ok_response(<<"target">>)]),
+    Origin = start_server(origin, [redirect_response(302, uri(Target, "/b"))]),
+
+    {ok, {200, _, <<"target">>}} =
+        hex_http_httpc:request(get, uri(Origin, "/a"), credentials(), undefined, #{}),
+
+    OriginRequest = received(origin),
+    {_, _} = binary:match(OriginRequest, <<"authorization: secret">>),
+    {_, _} = binary:match(OriginRequest, <<"x-hex-otp: 123456">>),
+
+    TargetRequest = received(target),
+    {_, _} = binary:match(TargetRequest, <<"GET /b ">>),
+    {_, _} = binary:match(TargetRequest, <<"accept: text/plain">>),
+    nomatch = binary:match(TargetRequest, <<"secret">>),
+    nomatch = binary:match(TargetRequest, <<"123456">>),
+    ok.
+
+redirect_to_same_origin_keeps_credentials(_Config) ->
+    Origin = start_server(origin, [redirect_response(301, "/b"), ok_response(<<"same">>)]),
+
+    {ok, {200, _, <<"same">>}} =
+        hex_http_httpc:request(get, uri(Origin, "/a"), credentials(), undefined, #{}),
+
+    _ = received(origin),
+    Redirected = received(origin),
+    {_, _} = binary:match(Redirected, <<"GET /b ">>),
+    {_, _} = binary:match(Redirected, <<"authorization: secret">>),
+    {_, _} = binary:match(Redirected, <<"x-hex-otp: 123456">>),
+    ok.
+
+redirect_not_followed_for_delete(_Config) ->
+    Origin = start_server(origin, [redirect_response(307, "/b"), ok_response(<<"followed">>)]),
+    {ok, {307, #{<<"location">> := <<"/b">>}, _}} =
+        hex_http_httpc:request(delete, uri(Origin, "/a"), #{}, undefined, #{}),
+
+    _ = received(origin),
+    ok.
+
+redirect_limit(_Config) ->
+    Origin = start_server(origin, lists:duplicate(4, redirect_response(302, "/a"))),
+
+    {error, too_many_redirects} =
+        hex_http_httpc:request(get, uri(Origin, "/a"), #{}, undefined, #{}),
+
+    [_, _, _, _] = [received(origin) || _ <- lists:seq(1, 4)],
+    ok.
+
+request_to_file_follows_redirect(Config) ->
+    PrivDir = proplists:get_value(priv_dir, Config),
+    Filename = filename:join(PrivDir, "download_redirect"),
+    Target = start_server(target, [ok_response(<<"target">>)]),
+    Origin = start_server(origin, [redirect_response(302, uri(Target, "/b"))]),
+
+    {ok, {200, _}} =
+        hex_http_httpc:request_to_file(
+            get, uri(Origin, "/a"), credentials(), undefined, Filename, #{}
+        ),
+
+    {ok, <<"target">>} = file:read_file(Filename),
+    _ = received(origin),
+    nomatch = binary:match(received(target), <<"secret">>),
+    ok.
+
+credentials() ->
+    #{
+        <<"authorization">> => <<"secret">>,
+        <<"x-hex-otp">> => <<"123456">>,
+        <<"accept">> => <<"text/plain">>
+    }.
+
+uri(Port, Path) ->
+    iolist_to_binary(["http://localhost:", integer_to_list(Port), Path]).
+
+ok_response(Body) ->
+    [
+        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: ",
+        integer_to_list(byte_size(Body)),
+        "\r\n\r\n",
+        Body
+    ].
+
+redirect_response(Status, Location) ->
+    [
+        "HTTP/1.1 ",
+        integer_to_list(Status),
+        " Redirect\r\nconnection: close\r\ncontent-length: 0\r\nlocation: ",
+        Location,
+        "\r\n\r\n"
+    ].
+
+%% Answers one connection per response and sends each request to the test
+%% process as `{Name, Request}'.
+start_server(Name, Responses) ->
+    {ok, ListenSock} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(ListenSock),
+    Self = self(),
+    spawn_link(fun() -> serve(ListenSock, Self, Name, Responses) end),
+    Port.
+
+serve(ListenSock, _Self, _Name, []) ->
+    gen_tcp:close(ListenSock);
+serve(ListenSock, Self, Name, [Response | Responses]) ->
+    case gen_tcp:accept(ListenSock, 2000) of
+        {ok, Sock} ->
+            {ok, Request} = gen_tcp:recv(Sock, 0, 5000),
+            Self ! {Name, Request},
+            gen_tcp:send(Sock, Response),
+            gen_tcp:close(Sock),
+            serve(ListenSock, Self, Name, Responses);
+        {error, timeout} ->
+            gen_tcp:close(ListenSock)
+    end.
+
+received(Name) ->
+    receive
+        {Name, Request} -> Request
+    after 5000 -> error({no_request, Name})
+    end.
 
 %% httpc async streaming only streams 2xx responses as messages.
 %% Non-2xx responses return the normal response tuple with the real
