@@ -41,6 +41,7 @@ all() ->
         root_keys_test,
         root_keys_organization_test,
         root_keys_p384_test,
+        p384_keys_test,
         default_root_keys_test,
         freshness_test,
         repo_org_not_set,
@@ -441,6 +442,37 @@ root_keys_p384_test(_Config) ->
     ]),
     ?assertError(
         {bad_root_key, P521Pem}, hex_repo:update_key_lists(Config#{repo_root_keys => [P521Pem]})
+    ),
+    ok.
+
+%% Hex.pm's root, intermediate, signing and freshness keys are all P-384
+p384_keys_test(_Config) ->
+    Generate = fun() -> public_key:generate_key({namedCurve, secp384r1}) end,
+    #{root_pem := RootPem, signing := Signing, freshness := Freshness, key_lists := KeyLists} =
+        root_keys_fixture(1, #{
+            root => Generate(),
+            intermediate => Generate(),
+            signing => Generate(),
+            freshness => Generate()
+        }),
+    Names = #{repository => <<"hexpm">>, packages => [#{name => <<"ecto">>}]},
+    Hash = crypto:hash(sha256, hex_registry:encode_names(Names)),
+    Header = hex_registry:build_freshness(Hash, erlang:system_time(second) + 3600, [Freshness]),
+    Response = fun(Headers) ->
+        fun(_) -> {ok, {200, Headers, hex_registry:build_names(Names, none, [Signing])}} end
+    end,
+    Config = fun(Headers) ->
+        (key_lists_config(KeyLists, #{<<"https://repo.test/names">> => Response(Headers)}))#{
+            repo_root_keys => [RootPem]
+        }
+    end,
+
+    {ok, Updated, _} = hex_repo:update_key_lists(Config(#{})),
+    Fresh = (Config(#{<<"x-hex-freshness">> => Header}))#{repo_key_lists => Updated},
+    ?assertMatch({ok, {200, _, #{packages := [_]}}}, hex_repo:get_names(Fresh)),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_repo:get_names((Config(#{}))#{repo_key_lists => Updated})
     ),
     ok.
 
