@@ -450,16 +450,21 @@ fixture(post, <<?TEST_API_URL, "/oauth/token">>, _, {_, Body}) ->
                 {ok, {200, api_headers(), term_to_binary(Payload)}}
             end;
         <<"client_credentials">> ->
-            % Simulate successful client credentials token exchange
-            #{<<"scope">> := Scope} = DecodedBody,
-            AccessToken = base64:encode(crypto:strong_rand_bytes(32)),
-            Payload = #{
-                <<"access_token">> => AccessToken,
-                <<"token_type">> => <<"bearer">>,
-                <<"expires_in">> => 1800,
-                <<"scope">> => Scope
-            },
-            {ok, {200, api_headers(), term_to_binary(Payload)}};
+            receive
+                {hex_http_test, client_credentials_response, Response} ->
+                    Response
+            after 0 ->
+                % Simulate successful client credentials token exchange
+                #{<<"scope">> := Scope} = DecodedBody,
+                AccessToken = base64:encode(crypto:strong_rand_bytes(32)),
+                Payload = #{
+                    <<"access_token">> => AccessToken,
+                    <<"token_type">> => <<"bearer">>,
+                    <<"expires_in">> => 1800,
+                    <<"scope">> => Scope
+                },
+                {ok, {200, api_headers(), term_to_binary(Payload)}}
+            end;
         <<"urn:ietf:params:oauth:grant-type:jwt-bearer">> ->
             receive
                 {hex_http_test, jwt_bearer_response, Response} ->

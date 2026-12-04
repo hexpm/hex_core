@@ -7,12 +7,31 @@
 
 all() ->
     [
+        invalid_header_test,
         bearer_error_test,
         bearer_error_parameters_test,
         bearer_error_several_challenges_test,
         bearer_error_quoted_string_test,
         bearer_error_none_test
     ].
+
+invalid_header_test(_Config) ->
+    Config = (hex_core:default_config())#{http_adapter => {hex_http_test, #{}}},
+    URI = <<"https://hex.pm/api/packages/ecto">>,
+    Headers = [
+        #{<<"authorization">> => <<"Bearer token\r\nx-injected: yes">>},
+        #{<<"authorization">> => <<"Bearer token\nx-injected: yes">>},
+        #{<<"x-injected: yes\r\nauthorization">> => <<"Bearer token">>}
+    ],
+    [
+        begin
+            {error, invalid_header} = hex_http:request(Config, get, URI, Header, undefined),
+            {error, invalid_header} =
+                hex_http:request_to_file(Config, get, URI, Header, undefined, "unused")
+        end
+     || Header <- Headers
+    ],
+    ok.
 
 bearer_error_test(_Config) ->
     %% What hexpm and repo.hex.pm send

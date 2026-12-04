@@ -955,7 +955,9 @@ exchange_for_oauth_token(RepoName, Config, AuthKey, Scope) ->
     ClientId = call_callback(Config, get_client_id, []),
     ExchangeConfig = exchange_config(Config),
     case hex_api_oauth:client_credentials_token(ExchangeConfig, ClientId, AuthKey, Scope) of
-        {ok, {200, _, #{<<"access_token">> := AccessToken, <<"expires_in">> := ExpiresIn}}} ->
+        {ok, {200, _, #{<<"access_token">> := AccessToken, <<"expires_in">> := ExpiresIn}}} when
+            is_binary(AccessToken), is_integer(ExpiresIn)
+        ->
             Tokens = #{
                 access_token => AccessToken,
                 expires_at => erlang:system_time(second) + ExpiresIn

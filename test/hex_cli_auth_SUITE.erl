@@ -51,6 +51,7 @@ all() ->
         resolve_repo_auth_oauth_exchange_new_token_test,
         resolve_repo_auth_oauth_exchange_existing_valid_test,
         resolve_repo_auth_oauth_exchange_existing_expired_test,
+        resolve_repo_auth_oauth_exchange_malformed_body_test,
         resolve_repo_auth_parent_repo_auth_key_test,
 
         %% with_api tests - OTP handling
@@ -410,6 +411,41 @@ resolve_repo_auth_oauth_exchange_new_token_test(_Config) ->
     after 100 ->
         error(token_not_persisted)
     end,
+    ok.
+
+resolve_repo_auth_oauth_exchange_malformed_body_test(_Config) ->
+    Bodies = [
+        #{<<"access_token">> => <<"token">>, <<"expires_in">> => <<"1800">>},
+        #{<<"access_token">> => 42, <<"expires_in">> => 1800}
+    ],
+
+    [
+        begin
+            Self = self(),
+            Config = config_with_callbacks(#{
+                auth_config => #{<<"hexpm">> => #{auth_key => <<"my_auth_key">>}},
+                persist_oauth_tokens => fun(_Scope, _Access, _Refresh, _Expires) ->
+                    Self ! persisted,
+                    ok
+                end
+            }),
+            Headers = #{<<"content-type">> => <<"application/vnd.hex+erlang; charset=utf-8">>},
+            Self !
+                {hex_http_test, client_credentials_response,
+                    {ok, {200, Headers, term_to_binary(Body)}}},
+
+            ?assertEqual(
+                {error, {auth_error, oauth_exchange_failed}},
+                hex_cli_auth:resolve_repo_auth(Config#{trusted => true, oauth_exchange => true})
+            ),
+
+            receive
+                persisted -> error({malformed_token_persisted, Body})
+            after 0 -> ok
+            end
+        end
+     || Body <- Bodies
+    ],
     ok.
 
 resolve_repo_auth_oauth_exchange_existing_valid_test(_Config) ->

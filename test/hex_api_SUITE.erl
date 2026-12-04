@@ -679,6 +679,8 @@ path_encoding_test(_Config) ->
     <<"k%C3%BC">> = hex_api:join_path_segments(["kü"]),
     {'EXIT', {badarg, _}} = (catch hex_api:join_path_segments([<<255>>])),
     {'EXIT', {badarg, _}} = (catch hex_api:join_path_segments([[16#110000]])),
+    {'EXIT', {badarg, _}} = (catch hex_api:join_path_segments(["keys", <<>>])),
+    {'EXIT', {badarg, _}} = (catch hex_api:join_path_segments(["packages", "", "releases"])),
     <<"">> = hex_api:join_path_segments([]),
     ok.
 
@@ -686,6 +688,7 @@ key_name_encoding_test(_Config) ->
     {ok, {200, _, #{<<"name">> := <<"my%20laptop%2Fci">>}}} =
         hex_api_key:get(?CONFIG, <<"my laptop/ci">>),
     {ok, {200, _, #{<<"name">> := <<"%2E%2E">>}}} = hex_api_key:delete(?CONFIG, <<"..">>),
+    {'EXIT', {badarg, _}} = (catch hex_api_key:delete(?CONFIG, <<>>)),
     ok.
 
 auth_resource_test(_Config) ->
