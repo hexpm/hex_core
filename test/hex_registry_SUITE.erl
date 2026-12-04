@@ -29,6 +29,10 @@ all() ->
         min_signing_keys_version_test,
         update_key_lists_expiry_test,
         update_key_lists_revoked_test,
+        revoked_root_key_stays_revoked_test,
+        public_key_encoding_test,
+        unpack_without_rsa_signature_test,
+        signature_entries_not_decoded_test,
         update_key_lists_retiring_test,
         unpack_key_lists_test,
         p384_test,
@@ -1061,6 +1065,11 @@ update_key_lists_rollback_test(_Config) ->
         hex_registry:update_key_lists(V2, V2#{signing := <<"garbage">>}, Opts)
     ),
 
+    %% A list that the root keys didn't sign gets that error whatever its
+    %% version is
+    Unsigned = key_lists(1, [generate_key()], [Intermediate], [Signing]),
+    ?assertEqual({error, untrusted_key_list}, hex_registry:update_key_lists(Unsigned, V2, Opts)),
+
     %% min_version
     ?assertEqual(
         {error, key_list_rollback},
@@ -1068,12 +1077,20 @@ update_key_lists_rollback_test(_Config) ->
     ),
     ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, none, Opts#{min_version => 2})),
     %% Stored lists below min_version are dropped, so the stored signing key
-    %% list with version 5 doesn't count
+    %% list with version 5 doesn't count. Their keys still count for `revoked'
     Stored = V1#{signing := maps:get(signing, key_lists(5, [Root], [Intermediate], [Signing]))},
     ?assertEqual(
         {error, key_list_rollback}, hex_registry:update_key_lists(V2, Stored, Opts)
     ),
-    ?assertMatch({ok, V2, _}, hex_registry:update_key_lists(V2, Stored, Opts#{min_version => 2})),
+    ?assertMatch(
+        {ok, V2, #{revoked := false}},
+        hex_registry:update_key_lists(V2, Stored, Opts#{min_version => 2})
+    ),
+    OtherKeys = key_lists(2, [Root], [generate_key()], [Signing]),
+    ?assertMatch(
+        {ok, OtherKeys, #{revoked := true}},
+        hex_registry:update_key_lists(OtherKeys, Stored, Opts#{min_version => 2})
+    ),
 
     %% A stored signing key list that no usable intermediate key signed
     %% doesn't count for the rollback check
@@ -1183,7 +1200,7 @@ update_key_lists_expiry_test(_Config) ->
     LongIntermediate = hex_registry:build_intermediate_keys(
         #{
             version => 1,
-            expires_at => 1000 * Day,
+            expires_at => 400 * Day,
             intermediate_keys => active_keys([Intermediate]),
             root_keys => active_keys([Root])
         },
@@ -1197,10 +1214,278 @@ update_key_lists_expiry_test(_Config) ->
         {error, {key_list_expiry_too_far, 60 * Day + 1}},
         hex_registry:update_key_lists(Lists(60 * Day + 1), none, Opts#{now => 0})
     ),
-    %% The intermediate key list has no such limit
     ?assertEqual(
         {error, {key_list_expired, 10}},
         hex_registry:update_key_lists(Lists(10), none, Opts#{now => 10})
+    ),
+    %% The intermediate key list expires at most 400 days from now
+    TooLong = hex_registry:build_intermediate_keys(
+        #{
+            version => 1,
+            expires_at => 400 * Day + 1,
+            intermediate_keys => active_keys([Intermediate]),
+            root_keys => active_keys([Root])
+        },
+        [Root]
+    ),
+    ?assertEqual(
+        {error, {key_list_expiry_too_far, 400 * Day + 1}},
+        hex_registry:update_key_lists(
+            #{intermediate => TooLong, signing => Signed(60 * Day)}, none, Opts#{now => 0}
+        )
+    ),
+    ok.
+
+%% A root key that the stored list revokes can't be left out or made usable
+%% again by a later list
+revoked_root_key_stays_revoked_test(_Config) ->
+    Root = generate_key(),
+    BackupRoot = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root, BackupRoot]), now => 1000},
+    [RootKey, BackupRootKey] = active_keys([Root, BackupRoot]),
+    Lists = fun(Version, RootKeys) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => Version,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                [Root]
+            ),
+            signing => hex_registry:build_signing_keys(
+                #{version => Version, expires_at => 2000, signing_keys => active_keys([Signing])},
+                [Intermediate]
+            )
+        }
+    end,
+    Revoked = BackupRootKey#{status := 'KEY_REVOKED'},
+    Stored = Lists(2, [RootKey, Revoked]),
+
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(3, [RootKey, Revoked]), Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey]), Stored, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey, BackupRootKey]), Stored, Opts)
+    ),
+    %% Also when the stored lists are below min_version
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Lists(3, [RootKey]), Stored, Opts#{min_version => 3})
+    ),
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(3, [RootKey, Revoked]), Stored, Opts#{min_version => 3}
+        )
+    ),
+    %% A root key that the client isn't configured with can be left out
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(3, [RootKey]), Stored, Opts#{root_keys := active_keys([Root])}
+        )
+    ),
+    %% A client without stored lists has nothing to compare with
+    ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Lists(3, [RootKey]), none, Opts)),
+    ok.
+
+%% A key is accepted as DER with a named curve and the uncompressed point
+%% only, so one key has one `public_key'
+public_key_encoding_test(_Config) ->
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Signing = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    Compressed = fun(PrivateKey) ->
+        #'ECPrivateKey'{publicKey = <<4, X:32/binary, Y:32/binary>>, parameters = Parameters} =
+            PrivateKey,
+        Point = #'ECPoint'{point = <<(2 + (binary:last(Y) band 1)), X/binary>>},
+        {'SubjectPublicKeyInfo', Der, not_encrypted} =
+            public_key:pem_entry_encode('SubjectPublicKeyInfo', {Point, Parameters}),
+        Der
+    end,
+    Key = fun(PublicKey, Status) ->
+        #{
+            algorithm => 'KEY_ALGORITHM_ECDSA_P256_SHA256',
+            public_key => PublicKey,
+            status => Status
+        }
+    end,
+
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P256_SHA256'},
+        hex_registry:public_key_algorithm(hex_registry:public_key_der(Root))
+    ),
+    ?assertEqual(
+        {ok, 'KEY_ALGORITHM_ECDSA_P384_SHA384'},
+        hex_registry:public_key_algorithm(
+            hex_registry:public_key_der(public_key:generate_key({namedCurve, secp384r1}))
+        )
+    ),
+    ?assertEqual(error, hex_registry:public_key_algorithm(Compressed(Root))),
+
+    %% A signature doesn't verify with the key in another encoding
+    Names = #{repository => <<"hexpm">>, packages => []},
+    {ok, Signed} = hex_registry:gunzip(hex_registry:build_names(Names, none, [Signing]), infinity),
+    ?assertMatch(
+        {ok, _},
+        hex_registry:decode_and_verify_signatures(Signed, names, signing_keys([Signing]))
+    ),
+    #{signatures := [Signature]} = SignedMessage = hex_pb_signed:decode_msg(Signed, 'Signed'),
+    CompressedSigned = hex_pb_signed:encode_msg(
+        SignedMessage#{
+            signatures := [Signature#{key_id := crypto:hash(sha256, Compressed(Signing))}]
+        },
+        'Signed'
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:decode_and_verify_signatures(
+            CompressedSigned,
+            names,
+            (signing_keys([]))#{signing_keys => [Key(Compressed(Signing), 'KEY_ACTIVE')]}
+        )
+    ),
+
+    %% An intermediate key list can't name a root key in another encoding
+    Lists = fun(RootKeys) ->
+        #{
+            intermediate => hex_registry:build_intermediate_keys(
+                #{
+                    version => 1,
+                    expires_at => 2000,
+                    intermediate_keys => active_keys([Intermediate]),
+                    root_keys => RootKeys
+                },
+                [Root]
+            ),
+            signing => hex_registry:build_signing_keys(
+                #{version => 1, expires_at => 2000, signing_keys => active_keys([Signing])},
+                [Intermediate]
+            )
+        }
+    end,
+    ?assertMatch(
+        {ok, _, _}, hex_registry:update_key_lists(Lists(active_keys([Root])), none, Opts)
+    ),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(
+            Lists(active_keys([Root]) ++ [Key(Compressed(Root), 'KEY_REVOKED')]), none, Opts
+        )
+    ),
+    %% A key of an algorithm that the client doesn't know is skipped
+    ?assertMatch(
+        {ok, _, _},
+        hex_registry:update_key_lists(
+            Lists(
+                active_keys([Root]) ++
+                    [#{public_key => <<"a key of another algorithm">>, status => 'KEY_ACTIVE'}]
+            ),
+            none,
+            Opts
+        )
+    ),
+    ok.
+
+%% A resource without an RSA signature, or one that isn't a `Signed' message,
+%% isn't signed for a client with a single public key
+unpack_without_rsa_signature_test(_Config) ->
+    TestPublicKey = ct:get_config({ssl_certs, test_pub}),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(
+            hex_registry:build_names(Names, none, [generate_key()]), <<"hexpm">>, TestPublicKey
+        )
+    ),
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(zlib:gzip(<<"garbage">>), <<"hexpm">>, TestPublicKey)
+    ),
+    %% A signature without a payload
+    ?assertEqual(
+        {error, bad_signature},
+        hex_registry:unpack_names(zlib:gzip(<<16#12, 1, 0>>), <<"hexpm">>, TestPublicKey)
+    ),
+    ok.
+
+%% A message with more signature entries than a client verifies isn't
+%% decoded, so a small response can't make the client build millions of terms
+signature_entries_not_decoded_test(_Config) ->
+    TestPublicKey = ct:get_config({ssl_certs, test_pub}),
+    Signing = generate_key(),
+    Names = #{repository => <<"hexpm">>, packages => []},
+    {ok, Signed} = hex_registry:gunzip(hex_registry:build_names(Names, none, [Signing]), infinity),
+    Entries = fun(Count) -> <<Signed/binary, (binary:copy(<<16#1A, 0>>, Count))/binary>> end,
+    List = signing_keys([Signing]),
+    ?assertMatch({ok, _}, hex_registry:decode_and_verify_signatures(Entries(15), names, List)),
+    ?assertEqual(
+        {error, bad_signature}, hex_registry:decode_and_verify_signatures(Entries(16), names, List)
+    ),
+
+    %% 16 MiB of empty entries, also after a group, which the decoder skips
+    Many = binary:copy(<<16#1A, 0>>, 8 * 1024 * 1024),
+    Memory = fun(Fun) ->
+        Parent = self(),
+        {Pid, Ref} = spawn_monitor(fun() ->
+            Result = Fun(),
+            {memory, Bytes} = process_info(self(), memory),
+            Parent ! {result, Result, Bytes}
+        end),
+        receive
+            {result, Result, Bytes} ->
+                receive
+                    {'DOWN', Ref, process, Pid, _} -> ok
+                end,
+                {Result, Bytes}
+        end
+    end,
+    [
+        ?assertMatch(
+            {{error, bad_signature}, Bytes} when Bytes < 1024 * 1024,
+            Memory(Fun)
+        )
+     || Fun <- [
+            fun() -> hex_registry:decode_and_verify_signatures(Many, names, List) end,
+            fun() ->
+                hex_registry:decode_and_verify_signatures(
+                    <<16#7B, 16#7C, Many/binary>>, names, List
+                )
+            end,
+            fun() -> hex_registry:unpack_names(zlib:gzip(Many), <<"hexpm">>, TestPublicKey) end
+        ]
+    ],
+
+    %% A key list file is at most 64 KiB
+    Root = generate_key(),
+    Intermediate = generate_key(),
+    Opts = #{root_keys => active_keys([Root]), now => 1000},
+    Lists = key_lists(1, [Root], [Intermediate], [Signing]),
+    {ok, SignedKeys} = hex_registry:gunzip(maps:get(signing, Lists), infinity),
+    Padded = fun(Size) ->
+        %% An unknown field, which a decoder skips
+        Padding = Size - byte_size(SignedKeys) - 4,
+        Lists#{
+            signing := zlib:gzip(
+                <<SignedKeys/binary, 16#7A, (16#80 bor (Padding band 16#7F)),
+                    (16#80 bor ((Padding bsr 7) band 16#7F)), (Padding bsr 14), 0:(Padding * 8)>>
+            )
+        }
+    end,
+    ?assertMatch({ok, _, _}, hex_registry:update_key_lists(Padded(64 * 1024), none, Opts)),
+    ?assertEqual(
+        {error, untrusted_key_list},
+        hex_registry:update_key_lists(Padded(64 * 1024 + 1), none, Opts)
     ),
     ok.
 
@@ -1607,6 +1892,20 @@ freshness_test(_Config) ->
 
     ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, Opts)),
     ?assertEqual({ok, 2000}, hex_registry:check_freshness(Header, Hash, List, #{now => 1999})),
+    %% An entry that expires more than 60 days from now doesn't count
+    MaxValidity = 60 * 24 * 60 * 60,
+    ?assertEqual(
+        {ok, 1000 + MaxValidity},
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1000 + MaxValidity, [Key]), Hash, List, Opts
+        )
+    ),
+    ?assertEqual(
+        {error, untrusted_freshness},
+        hex_registry:check_freshness(
+            hex_registry:build_freshness(Hash, 1001 + MaxValidity, [Key]), Hash, List, Opts
+        )
+    ),
     ?assertEqual(
         {error, {freshness_expired, 2000}},
         hex_registry:check_freshness(Header, Hash, List, #{now => 2000})
