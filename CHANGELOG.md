@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## v0.22.0 (2026-12-07)
+
+### Registry signing with root keys
+
+Registry resources of Hex.pm are verified with a chain of keys instead of one RSA public key. Root keys in the client config sign the intermediate key list, intermediate keys sign the signing key list, signing keys sign the registry files, and freshness keys sign a header that shows a response is current. The [registry signing keys specification](https://github.com/hexpm/specifications/blob/main/registry-signing-keys.md) describes the scheme, and its [client verification](https://github.com/hexpm/specifications/blob/main/registry-signing-keys.md#client-verification) section describes what hex_core does.
+
+Every caller of `hex_repo` has to change:
+
+* `hex_core:default_config/0` has the three [Hex.pm root keys](https://hex.pm/docs/public_keys) in the new `repo_root_keys` option, `2` as `repo_root_threshold` and `3` as `repo_min_key_list_version`. `repo_public_key` is `undefined`.
+* Fetch the repository's key lists with the new `hex_repo:update_key_lists/1`, store them and pass them as `repo_key_lists` with every `hex_repo` request. Fetch them again when they are a day old and after an `untrusted_signature` or `untrusted_freshness` error.
+* A registry request returns `{error, untrusted_signature}` without key lists or for a resource that no usable signing key signed, and `{error, untrusted_freshness}` or `{error, {freshness_expired, ExpiresAt}}` for a response whose `x-hex-freshness` header doesn't hold.
+* A caller that caches registry resources passes the `x-hex-payload-hash` header of the `200` response back in the new `repo_payload_hash` option next to `http_etag`, and uses a cached resource after a failed request only until the time in `x-hex-freshness-expires`.
+* A repository that is verified with `repo_public_key` sets `repo_root_keys` to `undefined`.
+
+`hex_registry` has the functions for verifying and building key lists, signatures and freshness headers. See its module documentation.
+
+### Security fixes
+
+* Only send the global OAuth token from the `get_oauth_tokens` callback with `hex_cli_auth:with_api/3,4` requests for the `hexpm` repository and its organizations. A request for another repository without an `api_key` sent the token to that repository's API, and with it the two-factor code and the refresh token when that API asked for them. `hex_cli_auth:workload_identity_auth/2` returns `none` for such a repository instead of requesting the CI job's OIDC token ([GHSA-jpr7-62cv-j99c](https://github.com/hexpm/hex_core/security/advisories/GHSA-jpr7-62cv-j99c), CVE-2026-141265).
+* Open the browser on Windows with `rundll32 url.dll,FileProtocolHandler` instead of `cmd /c start` in `hex_api_oauth:device_auth_flow/5` and `hex_api_oauth:open_browser/1`. A verification URL from the server could run commands through `cmd` ([GHSA-f4x4-qhcf-rrwh](https://github.com/hexpm/hex_core/security/advisories/GHSA-f4x4-qhcf-rrwh), CVE-2026-141137).
+
+### Other changes
+
+* `hex_http_httpc` follows the redirect of a GET request itself, at most three times, and removes the `authorization` and `x-hex-otp` headers when the scheme, host or port changes. A redirect response to any other method is returned to the caller.
+* `hex_http_httpc` fails a connection attempt after 15 seconds and a request after 5 minutes, unless `http_options` sets `connect_timeout` or `timeout`.
+* `hex_api_release:publish/3` takes `{owner, Organization}`, so a publish that creates the package creates it owned by the organization.
+* Return `{error, invalid_header}` from `hex_http:request/5` and `hex_http:request_to_file/6` for a header name or value with a carriage return or line feed.
+* Raise `badarg` for an empty path segment in `hex_api` requests. An empty key name in `hex_api_key:delete/2` sent the request of `hex_api_key:delete_all/1`.
+* Return `{error, {auth_error, oauth_exchange_failed}}` for a token exchange response whose `access_token` isn't a binary or whose `expires_in` isn't an integer, instead of crashing.
+* Return `{error, {tarball, invalid_inner_checksum}}` from `hex_tarball:unpack/2,3` for a `CHECKSUM` file that isn't hex, instead of crashing.
+* Use `-include` for `hex_core.hrl` in `hex_http`, which OTP 30 warns about for `-include_lib`.
+
 ## v0.21.1 (2026-10-22)
 
 * Fix `hex_tarball:create/2,3` and `hex_tarball:create_docs/1,2` crashing with a `function_clause` error when a file name resolves to the root of the tarball, such as `"."`. A directory with such a name is skipped, as in v0.19.0, and a regular file or symlink returns `{error, {tarball, {unsafe_path, Name}}}`.
