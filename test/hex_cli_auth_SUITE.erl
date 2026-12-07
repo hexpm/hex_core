@@ -35,6 +35,7 @@ all() ->
         resolve_api_auth_oauth_test,
         resolve_api_auth_oauth_expired_refresh_test,
         resolve_api_auth_oauth_no_refresh_token_test,
+        resolve_api_auth_oauth_custom_repo_test,
         resolve_api_auth_no_auth_test,
 
         %% resolve_repo_auth tests - trusted vs untrusted
@@ -82,6 +83,7 @@ all() ->
         with_api_invalid_token_reauth_inline_false_test,
 
         %% with_api tests - wrapper behavior
+        with_api_custom_repo_test,
         with_api_optional_test,
         with_api_optional_token_refresh_failed_test,
         with_api_refused_refresh_prompts_test,
@@ -122,6 +124,7 @@ all() ->
         %% workload_identity_auth tests
         workload_identity_auth_no_provider_test,
         workload_identity_auth_credentials_present_test,
+        workload_identity_auth_custom_repo_test,
         workload_identity_auth_audience_failed_test,
         workload_identity_auth_audience_not_allowed_test,
 
@@ -272,6 +275,16 @@ resolve_api_auth_oauth_no_refresh_token_test(_Config) ->
     {ok, ApiKey, AuthContext} = hex_cli_auth:resolve_api_auth(read, Config),
     ?assertEqual(<<"Bearer oauth_token">>, ApiKey),
     ?assertEqual(#{has_refresh_token => false}, AuthContext),
+    ok.
+
+resolve_api_auth_oauth_custom_repo_test(_Config) ->
+    Config = config_with_callbacks(#{
+        auth_config => #{},
+        get_oauth_tokens => fun() -> error(global_oauth_callback_called) end
+    }),
+
+    Result = hex_cli_auth:resolve_api_auth(read, Config#{repo_name => <<"custom">>}),
+    ?assertEqual({error, no_auth}, Result),
     ok.
 
 resolve_api_auth_no_auth_test(_Config) ->
@@ -1059,6 +1072,28 @@ with_api_invalid_token_reauth_inline_false_test(_Config) ->
 %%====================================================================
 %% Test Cases - with_api (wrapper behavior)
 %%====================================================================
+
+with_api_custom_repo_test(_Config) ->
+    %% The stored tokens are for Hex.pm, so a request to another repository's
+    %% API runs without them.
+    Now = erlang:system_time(second),
+    Config = config_with_callbacks(#{
+        oauth_tokens =>
+            {ok, #{
+                access_token => <<"oauth_token">>,
+                refresh_token => <<"refresh_token">>,
+                expires_at => Now + 3600
+            }}
+    }),
+
+    Result = hex_cli_auth:with_api(
+        read,
+        Config#{repo_name => <<"custom">>, api_url => <<"https://custom.test/api">>},
+        fun(Cfg) -> maps:get(api_key, Cfg, undefined) end,
+        [{optional, true}]
+    ),
+    ?assertEqual(undefined, Result),
+    ok.
 
 with_api_optional_test(_Config) ->
     %% Test optional => true allows requests without auth
@@ -2122,6 +2157,14 @@ workload_identity_auth_credentials_present_test(_Config) ->
     put_github_oidc_env("https://ci.test/unreachable"),
     Config = (config_with_callbacks(#{}))#{api_key => <<"configured_api_key">>},
     ?assertEqual(none, hex_cli_auth:workload_identity_auth(Config, <<"package:hexpm/foo">>)),
+    ok.
+
+workload_identity_auth_custom_repo_test(_Config) ->
+    %% No fixture answers the audience or CI token URLs, so the test crashes if
+    %% the CI job's OIDC token is requested for a repository that is not Hex.pm.
+    put_github_oidc_env("https://ci.test/unreachable"),
+    Config = (config_with_callbacks(#{}))#{repo_name => <<"custom">>},
+    ?assertEqual(none, hex_cli_auth:workload_identity_auth(Config, <<"package:custom/foo">>)),
     ok.
 
 workload_identity_auth_success_test(_Config) ->

@@ -72,7 +72,7 @@
 %% <ol>
 %% <li>Per-repo `api_key' from config (with optional OAuth exchange for hex.pm)</li>
 %% <li>Parent repo `api_key' (for "hexpm:org" organizations)</li>
-%% <li>Global OAuth token (refreshed if expired)</li>
+%% <li>Global OAuth token for Hex.pm repositories (refreshed if expired)</li>
 %% <li>Device auth flow (for write operations only)</li>
 %% </ol>
 %%
@@ -263,7 +263,7 @@ with_api(Permission, BaseConfig, Fun) ->
 %% <ol>
 %% <li>Per-repo `api_key' from config (with optional OAuth exchange for hex.pm)</li>
 %% <li>Parent repo `api_key' (for "hexpm:org" organizations)</li>
-%% <li>Global OAuth token (refreshed if expired)</li>
+%% <li>Global OAuth token for Hex.pm repositories (refreshed if expired)</li>
 %% <li>Device auth flow (when `should_authenticate' callback returns true)</li>
 %% </ol>
 %%
@@ -437,6 +437,13 @@ execute_without_workload_identity(BaseConfig, Fun, Error) ->
         {ok, {Status, _Headers}} when Status =:= 401; Status =:= 403 -> Error;
         Other -> Other
     end.
+
+%% @private
+%% Whether the repository is Hex.pm or one of its organization repositories.
+-spec is_hexpm_repo(binary()) -> boolean().
+is_hexpm_repo(<<"hexpm">>) -> true;
+is_hexpm_repo(<<"hexpm:", _/binary>>) -> true;
+is_hexpm_repo(_RepoName) -> false.
 
 %% @private
 %% Extract repository name from config.
@@ -614,9 +621,10 @@ is_token_expired(ExpiresAt) ->
 %% for API auth scoped to Scope (for example `<<"package:hexpm/my_package">>').
 %%
 %% Returns `none' when credentials already resolve through
-%% `resolve_api_auth/2' (any credential the user configured takes precedence)
-%% or when no supported CI provider is detected, in which case the caller
-%% falls back to its ordinary auth resolution. Call this once per publish and
+%% `resolve_api_auth/2' (any credential the user configured takes precedence),
+%% when the repository is not Hex.pm or one of its organizations, or when no
+%% supported CI provider is detected, in which case the caller falls back to
+%% its ordinary auth resolution. Call this once per publish and
 %% reuse the resulting key for every request the publish makes; do not call
 %% it from inside `with_api/3,4'.
 -spec workload_identity_auth(hex_core:config(), Scope :: binary()) ->
@@ -626,17 +634,24 @@ workload_identity_auth(Config, Scope) ->
         {ok, _ApiKey, _AuthContext} ->
             none;
         _NoUsableCredentials ->
-            case hex_oidc:detect_provider() of
-                {ok, Provider} ->
-                    case authenticate_workload_identity(Config, Provider, Scope) of
-                        {ok, #{access_token := AccessToken}} ->
-                            {ok, <<"Bearer ", AccessToken/binary>>};
-                        {error, _Reason} = Error ->
-                            Error
-                    end;
-                none ->
-                    none
+            case is_hexpm_repo(repo_name(Config)) of
+                true -> workload_identity_auth_with_provider(Config, Scope);
+                false -> none
             end
+    end.
+
+%% @private
+workload_identity_auth_with_provider(Config, Scope) ->
+    case hex_oidc:detect_provider() of
+        {ok, Provider} ->
+            case authenticate_workload_identity(Config, Provider, Scope) of
+                {ok, #{access_token := AccessToken}} ->
+                    {ok, <<"Bearer ", AccessToken/binary>>};
+                {error, _Reason} = Error ->
+                    Error
+            end;
+        none ->
+            none
     end.
 
 %% @private
@@ -735,8 +750,11 @@ resolve_api_auth(_Permission, Config) ->
                 {ok, ApiKey} ->
                     {ok, ApiKey, #{has_refresh_token => false}};
                 error ->
-                    %% 3. Try global OAuth token
-                    resolve_oauth_token_with_context(Config, false)
+                    %% 3. Hex.pm or child repository + global OAuth tokens
+                    case is_hexpm_repo(RepoName) of
+                        true -> resolve_oauth_token_with_context(Config, false);
+                        false -> {error, no_auth}
+                    end
             end
     end.
 
