@@ -44,7 +44,7 @@ all() ->
         oauth_device_auth_flow_organization_reauth_test,
         oauth_device_auth_flow_malformed_organization_reauth_test,
         oauth_organization_reauth_required_test,
-        oauth_win_cmd_args_escapes_metacharacters_test,
+        oauth_win_open_args_test,
         oauth_revoke_test,
         oauth_client_credentials_test,
         oauth_jwt_bearer_token_test,
@@ -561,25 +561,12 @@ oauth_organization_reauth_required_test(_Config) ->
     ),
     ok.
 
-oauth_win_cmd_args_escapes_metacharacters_test(_Config) ->
-    % cmd.exe parses the command line before `start' sees it, and erts only
-    % quotes an argument containing whitespace, so a server-supplied URL reaches
-    % cmd with its separators inert or it runs whatever trails them.
+oauth_win_open_args_test(_Config) ->
+    % The URL is one argument of rundll32, so no command interpreter reads the
+    % characters of a server-supplied URL.
     ?assertEqual(
-        ["/c", "start", "", "https://example.com/^&calc.exe"],
-        hex_api_oauth:win_cmd_args("https://example.com/&calc.exe")
-    ),
-    ?assertEqual(
-        ["/c", "start", "", "https://example.com/^%PATH^%"],
-        hex_api_oauth:win_cmd_args("https://example.com/%PATH%")
-    ),
-    ?assertEqual(
-        ["/c", "start", "", "^^^&^|^<^>^(^)^\"^%"],
-        hex_api_oauth:win_cmd_args("^&|<>()\"%")
-    ),
-    ?assertEqual(
-        ["/c", "start", "", "https://example.com/plain"],
-        hex_api_oauth:win_cmd_args("https://example.com/plain")
+        ["url.dll,FileProtocolHandler", "https://example.com/?k=%OS:T=%&calc.exe"],
+        hex_api_oauth:win_open_args("https://example.com/?k=%OS:T=%&calc.exe")
     ),
     ok.
 
