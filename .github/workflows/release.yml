@@ -91,7 +91,7 @@ jobs:
               echo "hex_core $VERSION is already published"
               ;;
             404)
-              rebar3 hex publish --yes --wait
+              rebar3 hex publish --yes
               ;;
             *)
               echo "::error::hex.pm returned HTTP $status when checking if hex_core $VERSION is published"
