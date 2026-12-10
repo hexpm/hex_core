@@ -39,8 +39,5 @@ jobs:
 
       # Publishes the version in src/hex_core.app.src to Hex, tags it and
       # creates the GitHub release with the version's CHANGELOG.md section,
-      # each when it's missing. With wait: false a release that hex.pm stages
-      # for approval doesn't hold the job until it's approved.
+      # each when it's missing
       - uses: hexpm/release-action@5d8fc8067d9fcfa24516c0e051dbc170ac435fbd # v1.0.0
-        with:
-          wait: false
