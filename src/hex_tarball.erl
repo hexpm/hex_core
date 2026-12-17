@@ -6,6 +6,7 @@
     create_docs/1, create_docs/2,
     unpack/2, unpack/3,
     unpack_docs/2, unpack_docs/3,
+    check_docs/1, check_docs/2,
     format_checksum/1,
     format_error/1
 ]).
@@ -89,7 +90,7 @@ create(Metadata, Files, Config) ->
                 false ->
                     {error, {tarball, {file_too_big, "metadata.config"}}};
                 true ->
-                    case prepare_files(Files, FilesRoot) of
+                    case prepare_files(Files, FilesRoot, Config, [regular, directory, symlink]) of
                         {ok, PreparedFiles} ->
                             ContentsTarball = create_memory_tarball(PreparedFiles),
                             ContentsTarballCompressed = gzip(ContentsTarball),
@@ -162,7 +163,7 @@ create_docs(Files, Config) ->
     } = Config,
     FilesRoot = maps:get(tarball_files_root, Config, "."),
 
-    case prepare_files(Files, FilesRoot) of
+    case prepare_files(Files, FilesRoot, Config, [regular, directory]) of
         {ok, PreparedFiles} ->
             UncompressedTarball = create_memory_tarball(PreparedFiles),
 
@@ -247,7 +248,7 @@ unpack(Input, memory, Config) ->
         true ->
             OuterChecksum = outer_checksum(Input),
             Source = tar_source(Input),
-            case hex_erl_tar:extract(Source, [memory]) of
+            case extract_outer(Source, [memory], Config) of
                 {ok, []} ->
                     {error, {tarball, empty}};
                 {ok, FileList} ->
@@ -272,7 +273,7 @@ unpack(Input, Output, Config) ->
             case make_tmp_dir(TmpDir) of
                 ok ->
                     try
-                        case hex_erl_tar:extract(Source, [{cwd, TmpDir}]) of
+                        case extract_outer(Source, [{cwd, TmpDir}], Config) of
                             ok ->
                                 case read_outer_files(TmpDir) of
                                     {ok, Files} ->
@@ -348,12 +349,12 @@ unpack(Tarball, Output) ->
         {ok, contents()} | {error, term()};
     (tarball() | {file, filename()}, filename(), hex_core:config()) -> ok | {error, term()}.
 unpack_docs(Input, Output, Config) ->
-    case check_docs_input_size(Input, Config) of
-        true ->
+    case check_docs(Input, Config) of
+        ok ->
             MaxSize = maps:get(docs_tarball_max_uncompressed_size, Config),
             unpack_tarball(tar_source(Input), Output, MaxSize);
-        false ->
-            {error, {tarball, too_big}}
+        {error, _} = Error ->
+            Error
     end.
 
 -spec unpack_docs
@@ -361,6 +362,41 @@ unpack_docs(Input, Output, Config) ->
     (tarball() | {file, filename()}, filename()) -> ok | {error, term()}.
 unpack_docs(Input, Output) ->
     unpack_docs(Input, Output, hex_core:default_config()).
+
+%% @doc
+%% Checks a docs tarball the way `unpack_docs/3' does, without extracting it.
+%%
+%% Examples:
+%%
+%% ```
+%% > hex_tarball:check_docs(Tarball).
+%% ok
+%% '''
+-spec check_docs(tarball() | {file, filename()}, hex_core:config()) -> ok | {error, term()}.
+check_docs(Input, Config) ->
+    case check_docs_input_size(Input, Config) of
+        true ->
+            MaxSize = maps:get(docs_tarball_max_uncompressed_size, Config),
+            Limits = (entry_limits(Config))#{
+                types => [regular, directory], max_size => MaxSize, read_only_duplicates => true
+            },
+            case check_entries(tar_source(Input), [compressed, {max_size, MaxSize}], Limits) of
+                ok ->
+                    ok;
+                {error, {entry, Reason}} ->
+                    {error, {tarball, Reason}};
+                {error, too_big} ->
+                    {error, {tarball, {too_big_uncompressed, MaxSize}}};
+                {error, _} = Error ->
+                    Error
+            end;
+        false ->
+            {error, {tarball, too_big}}
+    end.
+
+-spec check_docs(tarball() | {file, filename()}) -> ok | {error, term()}.
+check_docs(Input) ->
+    check_docs(Input, hex_core:default_config()).
 
 %% @doc
 %% Returns base16-encoded representation of checksum.
@@ -390,9 +426,19 @@ format_error({tarball, {unsafe_path, Name}}) ->
 format_error({tarball, {unsafe_symlink, Name, LinkTarget}}) ->
     io_lib:format("unsafe symlink in tarball: ~s -> ~s", [Name, LinkTarget]);
 format_error({tarball, {unsupported_file_type, Name, Type}}) ->
-    io_lib:format("unsupported file type in tarball: ~s (~p)", [Name, Type]);
+    io_lib:format("unsupported file type in tarball: ~ts (~p)", [Name, Type]);
 format_error({tarball, {duplicate_file, Name}}) ->
     io_lib:format("duplicate file in tarball: ~ts", [Name]);
+format_error({tarball, {read_only_duplicate, Name}}) ->
+    io_lib:format("duplicate of a read-only file in tarball: ~ts", [Name]);
+format_error({tarball, {unexpected_file, Name}}) ->
+    io_lib:format("unexpected file in tarball: ~ts", [Name]);
+format_error({tarball, {too_many_files, Max}}) ->
+    io_lib:format("tarball has more than ~B files", [Max]);
+format_error({tarball, {path_too_long, Name, Max}}) ->
+    io_lib:format("path in tarball is longer than ~B bytes: ~ts", [Max, lists:sublist(Name, Max)]);
+format_error({tarball, {path_too_deep, Name, Max}}) ->
+    io_lib:format("path in tarball is nested deeper than ~B levels: ~ts", [Max, Name]);
 format_error({tarball, {invalid_file_options, Name, Options}}) ->
     io_lib:format("invalid options for file ~ts: ~tp", [Name, Options]);
 format_error({tarball, Reason}) ->
@@ -440,6 +486,96 @@ inner_checksum(Version, MetadataBinary, ContentsBinary) ->
 %% @private
 checksum(ContentsBinary) when is_binary(ContentsBinary) ->
     crypto:hash(sha256, ContentsBinary).
+
+%% @private
+extract_outer(Source, Opts, Config) ->
+    Limits = (entry_limits(Config))#{types => [regular], root_only => true},
+    case check_entries(Source, [], Limits) of
+        ok -> hex_erl_tar:extract(Source, Opts);
+        {error, {entry, Reason}} -> {error, Reason};
+        {error, _} = Error -> Error
+    end.
+
+%% @private
+entry_limits(Config) ->
+    #{
+        max_files => maps:get(tarball_max_files, Config),
+        max_path_length => maps:get(tarball_max_path_length, Config),
+        max_path_depth => maps:get(tarball_max_path_depth, Config),
+        max_size => infinity,
+        root_only => false,
+        read_only_duplicates => false
+    }.
+
+%% @private
+%% Checks the entries of a tarball before it is extracted. Returns
+%% `{error, {entry, Reason}}' for an entry the limits don't allow.
+check_entries(Source, Opts, Limits) ->
+    State = Limits#{count => 0, size => 0, names => #{}},
+    case hex_erl_tar:foldl(Source, fun check_entry/2, State, Opts) of
+        {ok, _State} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+check_entry({Name, Type, Size, Mode}, State) ->
+    #{
+        types := Types,
+        max_files := MaxFiles,
+        max_path_length := MaxLength,
+        max_path_depth := MaxDepth,
+        max_size := MaxSize,
+        root_only := RootOnly,
+        count := Count0,
+        size := Size0
+    } = State,
+    Count = Count0 + 1,
+    TotalSize = Size0 + Size,
+    Parts = [Part || Part <- string:tokens(Name, "/"), Part =/= "."],
+    Errors = [
+        {Count > MaxFiles, {entry, {too_many_files, MaxFiles}}},
+        {not lists:member(Type, Types), {entry, {unsupported_file_type, Name, Type}}},
+        {path_length(Name) > MaxLength, {entry, {path_too_long, Name, MaxLength}}},
+        {length(Parts) > MaxDepth, {entry, {path_too_deep, Name, MaxDepth}}},
+        {
+            RootOnly andalso (length(Parts) =/= 1 orelse Parts =:= [".."]),
+            {entry, {unexpected_file, Name}}
+        },
+        {TotalSize > MaxSize, too_big}
+    ],
+    case lists:keyfind(true, 1, Errors) of
+        {true, Reason} ->
+            {error, Reason};
+        false ->
+            check_entry_name(Name, Type, Mode, Parts, State#{count := Count, size := TotalSize})
+    end.
+
+%% The outer tarball can't repeat a name. Names that differ in case are the
+%% same file on a case-insensitive file system. A docs tarball can't repeat
+%% the path of a regular file without owner write permission, because
+%% extracting the later entry fails with eacces.
+check_entry_name(_Name, _Type, _Mode, [Part], #{root_only := true, names := Names} = State) ->
+    Key = string:casefold(Part),
+    case Names of
+        #{Key := _} -> {error, {entry, {duplicate_file, Part}}};
+        _ -> {ok, State#{names := Names#{Key => true}}}
+    end;
+check_entry_name(Name, regular, Mode, Parts, #{read_only_duplicates := true} = State) ->
+    #{names := Names} = State,
+    Key = string:join(Parts, "/"),
+    case Names of
+        #{Key := _} -> {error, {entry, {read_only_duplicate, Name}}};
+        _ when Mode band 8#200 =:= 0 -> {ok, State#{names := Names#{Key => true}}};
+        _ -> {ok, State}
+    end;
+check_entry_name(_Name, _Type, _Mode, _Parts, State) ->
+    {ok, State}.
+
+%% @private
+path_length(Name) ->
+    case unicode:characters_to_binary(Name) of
+        Binary when is_binary(Binary) -> byte_size(Binary);
+        _ -> length(Name)
+    end.
 
 %% @private
 tar_source({file, Path}) -> Path;
@@ -635,26 +771,30 @@ finish_unpack(#{
         none ->
             {ok, Result};
         memory ->
-            case unpack_contents(Contents, memory, MaxUncompressedSize) of
+            case unpack_contents(Contents, memory, MaxUncompressedSize, Config) of
                 {ok, UnpackedContents} ->
                     {ok, Result#{contents => UnpackedContents}};
+                {error, {entry, Reason}} ->
+                    {error, {tarball, Reason}};
                 {error, Reason} ->
                     {error, {inner_tarball, Reason}}
             end;
         _ ->
             filelib:ensure_dir(filename:join(Output, "*")),
-            case unpack_contents(Contents, Output, MaxUncompressedSize) of
+            case unpack_contents(Contents, Output, MaxUncompressedSize, Config) of
                 ok ->
                     update_mtimes(Output),
                     copy_metadata_config(Output, maps:get("metadata.config", Files)),
                     {ok, Result};
+                {error, {entry, Reason}} ->
+                    {error, {tarball, Reason}};
                 {error, Reason} ->
                     {error, {inner_tarball, Reason}}
             end
     end.
 
 %% @private
-unpack_contents(Contents, Output, MaxSize) ->
+unpack_contents(Contents, Output, MaxSize, Config) ->
     Opts =
         case Output of
             memory -> [memory, compressed];
@@ -665,7 +805,13 @@ unpack_contents(Contents, Output, MaxSize) ->
             {path, ContentsPath} -> ContentsPath;
             ContentsBinary -> {binary, ContentsBinary}
         end,
-    case hex_erl_tar:extract(Source, [{max_size, MaxSize} | Opts]) of
+    Limits = (entry_limits(Config))#{types => [regular, directory, symlink], max_size => MaxSize},
+    Result =
+        case check_entries(Source, [compressed, {max_size, MaxSize}], Limits) of
+            ok -> hex_erl_tar:extract(Source, [{max_size, MaxSize} | Opts]);
+            {error, _} = Error -> Error
+        end,
+    case Result of
         {error, too_big} ->
             {error, {too_big_uncompressed, MaxSize}};
         Other ->
@@ -1074,18 +1220,43 @@ guess_build_tools(Metadata) ->
 %% Validates the files and resolves each one to an entry that doesn't depend on
 %% the order of the given files, on file system permissions beyond the owner
 %% execute bit, or on files on disk that were not given
-prepare_files(Files, FilesRoot) ->
+prepare_files(Files, FilesRoot, Config, Types) ->
     case validate_create_files(Files, FilesRoot) of
         {ok, ValidatedFiles} ->
             SortedFiles = lists:keysort(1, ValidatedFiles),
             Keys = lists:sort([archive_path_key(Name) || {Name, _} <- SortedFiles]),
             case duplicate_key(Keys) of
                 {ok, Key} -> {error, {tarball, {duplicate_file, Key}}};
-                error -> {ok, drop_non_empty_directories(SortedFiles)}
+                error -> check_create_limits(drop_non_empty_directories(SortedFiles), Config, Types)
             end;
         {error, _} = Error ->
             Error
     end.
+
+check_create_limits(Files, Config, Types) ->
+    #{max_files := MaxFiles, max_path_length := MaxLength, max_path_depth := MaxDepth} =
+        entry_limits(Config),
+    Errors = [
+        Reason
+     || {Name, Entry} <- Files,
+        {true, Reason} <- [
+            {
+                not lists:member(entry_type(Entry), Types),
+                {unsupported_file_type, Name, entry_type(Entry)}
+            },
+            {path_length(Name) > MaxLength, {path_too_long, Name, MaxLength}},
+            {length(archive_path_parts(Name)) > MaxDepth, {path_too_deep, Name, MaxDepth}}
+        ]
+    ],
+    case {length(Files) > MaxFiles, Errors} of
+        {true, _} -> {error, {tarball, {too_many_files, MaxFiles}}};
+        {false, [Reason | _]} -> {error, {tarball, Reason}};
+        {false, []} -> {ok, Files}
+    end.
+
+entry_type(directory) -> directory;
+entry_type({symlink, _}) -> symlink;
+entry_type(_) -> regular.
 
 duplicate_key([Key, Key | _]) ->
     {ok, Key};

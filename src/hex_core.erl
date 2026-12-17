@@ -98,6 +98,15 @@
 %% * `tarball_max_uncompressed_size' - Maximum size of uncompressed package tarball, defaults to
 %%   `134_217_728' (128 MiB). Set to `infinity' to not enforce the limit.
 %%
+%% * `tarball_max_files' - Maximum number of entries in a package or docs tarball,
+%%   defaults to `10_000'. Set to `infinity' to not enforce the limit.
+%%
+%% * `tarball_max_path_length' - Maximum length in bytes of a path in a package or docs
+%%   tarball, defaults to `255'. Set to `infinity' to not enforce the limit.
+%%
+%% * `tarball_max_path_depth' - Maximum number of segments of a path in a package or docs
+%%   tarball, defaults to `16'. Set to `infinity' to not enforce the limit.
+%%
 %% * `tarball_files_root' - Root directory for source files when creating tarballs.
 %%   Filesystem source paths must resolve inside this root after following symlinks.
 %%   Relative source paths are resolved from this root and absolute source paths must be
@@ -179,6 +188,9 @@
     tarball_files_root => file:filename(),
     tarball_max_size => pos_integer() | infinity,
     tarball_max_uncompressed_size => pos_integer() | infinity,
+    tarball_max_files => pos_integer() | infinity,
+    tarball_max_path_length => pos_integer() | infinity,
+    tarball_max_path_depth => pos_integer() | infinity,
     docs_tarball_max_size => pos_integer() | infinity,
     docs_tarball_max_uncompressed_size => pos_integer() | infinity,
     registry_max_uncompressed_size => pos_integer() | infinity,
@@ -218,6 +230,9 @@ default_config() ->
         tarball_files_root => ".",
         tarball_max_size => 16 * 1024 * 1024,
         tarball_max_uncompressed_size => 128 * 1024 * 1024,
+        tarball_max_files => 10000,
+        tarball_max_path_length => 255,
+        tarball_max_path_depth => 16,
         docs_tarball_max_size => 16 * 1024 * 1024,
         docs_tarball_max_uncompressed_size => 128 * 1024 * 1024,
         registry_max_uncompressed_size => 16 * 1024 * 1024,

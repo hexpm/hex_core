@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## Unreleased
+
+* Limit the entries of package and docs tarballs in `hex_tarball:create/3`, `create_docs/2`, `unpack/3` and `unpack_docs/3`. A tarball holds at most `tarball_max_files` entries (`10000`), and a path is at most `tarball_max_path_length` bytes (`255`) and `tarball_max_path_depth` segments (`16`). The three config options are new and take `infinity`. `unpack/3` with the `none` output checks the outer tarball only. The errors are `{tarball, {too_many_files, Max}}`, `{tarball, {path_too_long, Name, Max}}` and `{tarball, {path_too_deep, Name, Max}}`.
+* Return `{error, {tarball, {unsupported_file_type, Name, Type}}}` from `hex_tarball:unpack/3` for package contents with an entry that isn't a regular file, directory or symlink, and from `create_docs/2` and `unpack_docs/3` for an entry that isn't a regular file or directory. Sparse entries were extracted before and are rejected.
+* Return `{error, {tarball, {duplicate_file, Name}}}` from `hex_tarball:unpack/3` for an outer tarball that repeats a name, also when the names differ only in case, and `{error, {tarball, {unexpected_file, Name}}}` or `unsupported_file_type` for an outer entry that isn't a regular file at the root. The last entry of a name was used before.
+* Return `{error, {tarball, {read_only_duplicate, Name}}}` from `hex_tarball:unpack_docs/3` for a docs tarball that repeats the path of a regular file without owner write permission. Extracting it to disk failed with `eacces` before.
+* Add `hex_tarball:check_docs/1,2`, which checks a docs tarball the way `unpack_docs/3` does without extracting it.
+
 ## v0.22.0 (2026-12-07)
 
 ### Registry signing with root keys
