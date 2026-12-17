@@ -63,6 +63,12 @@ all() ->
         file_unpack_too_big_test,
         file_unpack_oversized_inner_files_test,
         oversized_outer_files_test,
+        duplicate_outer_files_test,
+        outer_entries_test,
+        entry_limits_to_create_test,
+        entry_limits_to_unpack_test,
+        unsupported_file_types_to_unpack_test,
+        docs_read_only_duplicate_test,
         too_big_metadata_to_create_test,
         streamed_extract_test,
         sparse_hole_test,
@@ -913,6 +919,7 @@ do_non_ascii_names(Config, EncodingFlag) ->
         {"lib/链接.ex", "link"},
         {"priv/données", "empty"}
     ],
+    DocsFiles = lists:keydelete("lib/链接.ex", 1, Files),
     %% a/日 -> .. resolves to the extraction dir, so b -> a/日/.. escapes it
     %% and a/日/../../x climbs above it
     UnsafeSymlinkFiles = [{"a/日", "sub/up"}, {"b", "escape"}],
@@ -924,7 +931,9 @@ do_non_ascii_names(Config, EncodingFlag) ->
         with_peer("+fnu", fun(Peer) ->
             {ok, #{tarball := T1}} =
                 peer:call(Peer, hex_tarball, create, [Metadata, Files, CreateConfig]),
-            {ok, T2} = peer:call(Peer, hex_tarball, create_docs, [Files, CreateConfig]),
+            {error, {tarball, {unsupported_file_type, "lib/链接.ex", symlink}}} =
+                peer:call(Peer, hex_tarball, create_docs, [Files, CreateConfig]),
+            {ok, T2} = peer:call(Peer, hex_tarball, create_docs, [DocsFiles, CreateConfig]),
             {ok, #{tarball := T3}} =
                 peer:call(Peer, hex_tarball, create, [Metadata, UnsafeSymlinkFiles, CreateConfig]),
             {ok, #{tarball := T4}} =
@@ -958,7 +967,10 @@ do_non_ascii_names(Config, EncodingFlag) ->
     ?assertEqual(
         lists:sort([{<<"hex_metadata.config">>, regular} | Expected]), list_raw_tree(Unpacked)
     ),
-    ?assertEqual(lists:sort(Expected), list_raw_tree(raw_name(DocsDir))),
+    ?assertEqual(
+        lists:sort(lists:keydelete(<<"lib/链接.ex"/utf8>>, 1, Expected)),
+        list_raw_tree(raw_name(DocsDir))
+    ),
 
     Link = <<Unpacked/binary, "/lib/链接.ex"/utf8>>,
     {ok, LinkTarget} = file:read_link_all(Link),
@@ -1650,6 +1662,7 @@ docs_test(Config) ->
 
     Files = [{"index.html", <<"Docs">>}],
     {ok, Tarball} = hex_tarball:create_docs(Files),
+    ok = hex_tarball:check_docs(Tarball),
     {ok, Files} = hex_tarball:unpack_docs(Tarball, memory),
     ok = hex_tarball:unpack_docs(Tarball, UnpackDir),
     {ok, <<"Docs">>} = file:read_file(filename:join(UnpackDir, "index.html")),
@@ -1803,6 +1816,191 @@ oversized_outer_files_test(_Config) ->
 
     ok.
 
+duplicate_outer_files_test(Config) ->
+    BaseDir = ?config(priv_dir, Config),
+    Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
+    {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, [{"rebar.config", <<"">>}]),
+    {ok, OuterFiles} = hex_erl_tar:extract({binary, Tarball}, [memory]),
+    Output = filename:join(BaseDir, "duplicate_outer_files"),
+
+    lists:foreach(
+        fun({Name, Duplicate}) ->
+            {Name, Data} = lists:keyfind(Name, 1, OuterFiles),
+            Path = filename:join(BaseDir, "duplicate_outer_files.tar"),
+            ok = hex_erl_tar:create(Path, [{Duplicate, Data} | OuterFiles], [write]),
+            {ok, Binary} = file:read_file(Path),
+            Error = {error, {tarball, {duplicate_file, Name}}},
+            [
+                Error = hex_tarball:unpack(Input, UnpackOutput)
+             || Input <- [Binary, {file, Path}], UnpackOutput <- [memory, none, Output]
+            ]
+        end,
+        [
+            {"VERSION", "VERSION"},
+            {"CHECKSUM", "CHECKSUM"},
+            {"metadata.config", "metadata.config"},
+            {"contents.tar.gz", "contents.tar.gz"},
+            {"contents.tar.gz", "./contents.tar.gz"},
+            {"contents.tar.gz", "Contents.tar.gz"},
+            {"CHECKSUM", "Checksum"}
+        ]
+    ),
+
+    "duplicate file in tarball: contents.tar.gz" = lists:flatten(
+        hex_tarball:format_error({tarball, {duplicate_file, "contents.tar.gz"}})
+    ),
+    ok.
+
+outer_entries_test(_Config) ->
+    Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
+    {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, [{"rebar.config", <<"">>}]),
+    Entries = binary:part(Tarball, 0, byte_size(Tarball) - 1024),
+
+    lists:foreach(
+        fun({Entry, Reason}) ->
+            Binary = <<Entries/binary, Entry/binary, (tar_end())/binary>>,
+            [
+                {error, {tarball, Reason}} = hex_tarball:unpack(Binary, Output)
+             || Output <- [memory, none]
+            ]
+        end,
+        [
+            {tar_entry("dir/", $5, <<>>), {unsupported_file_type, "dir", directory}},
+            {tar_entry("link", $2, <<>>), {unsupported_file_type, "link", symlink}},
+            {tar_entry("dir/file", $0, <<>>), {unexpected_file, "dir/file"}},
+            {tar_entry("..", $0, <<>>), {unexpected_file, ".."}}
+        ]
+    ),
+
+    "unexpected file in tarball: dir/file" = lists:flatten(
+        hex_tarball:format_error({tarball, {unexpected_file, "dir/file"}})
+    ),
+    ok.
+
+entry_limits_to_create_test(_Config) ->
+    Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
+    Config = hex_core:default_config(),
+    Create = fun(Files, CreateConfig) ->
+        {
+            hex_tarball:create(Metadata, Files, CreateConfig),
+            hex_tarball:create_docs(Files, CreateConfig)
+        }
+    end,
+
+    {{ok, _}, {ok, _}} = Create(numbered_files(10000), Config),
+    TooManyFiles = {error, {tarball, {too_many_files, 10000}}},
+    {TooManyFiles, TooManyFiles} = Create(numbered_files(10001), Config),
+    {{ok, _}, {ok, _}} = Create(numbered_files(10001), Config#{tarball_max_files => infinity}),
+
+    LongPath = lists:duplicate(256, $a),
+    {{ok, _}, {ok, _}} = Create([{tl(LongPath), <<>>}], Config),
+    PathTooLong = {error, {tarball, {path_too_long, LongPath, 255}}},
+    {PathTooLong, PathTooLong} = Create([{LongPath, <<>>}], Config),
+    {{ok, _}, {ok, _}} = Create([{LongPath, <<>>}], Config#{tarball_max_path_length => infinity}),
+    %% The length is counted in bytes
+    {{error, {tarball, {path_too_long, _, 255}}}, _} =
+        Create([{lists:duplicate(128, 16#E9), <<>>}], Config),
+
+    DeepPath = string:join(lists:duplicate(17, "a"), "/"),
+    {{ok, _}, {ok, _}} = Create([{tl(tl(DeepPath)), <<>>}], Config),
+    PathTooDeep = {error, {tarball, {path_too_deep, DeepPath, 16}}},
+    {PathTooDeep, PathTooDeep} = Create([{DeepPath, <<>>}], Config),
+    {{ok, _}, {ok, _}} = Create([{DeepPath, <<>>}], Config#{tarball_max_path_depth => infinity}),
+
+    "tarball has more than 10000 files" = lists:flatten(
+        hex_tarball:format_error({tarball, {too_many_files, 10000}})
+    ),
+    "path in tarball is longer than 255 bytes: " ++ _ = lists:flatten(
+        hex_tarball:format_error({tarball, {path_too_long, LongPath, 255}})
+    ),
+    "path in tarball is nested deeper than 16 levels: " ++ _ = lists:flatten(
+        hex_tarball:format_error({tarball, {path_too_deep, DeepPath, 16}})
+    ),
+    ok.
+
+entry_limits_to_unpack_test(Config) ->
+    BaseDir = ?config(priv_dir, Config),
+    Output = filename:join(BaseDir, "entry_limits"),
+    Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
+    Unlimited = (hex_core:default_config())#{
+        tarball_max_files => infinity,
+        tarball_max_path_length => infinity,
+        tarball_max_path_depth => infinity
+    },
+    LongPath = lists:duplicate(256, $a),
+    DeepPath = string:join(lists:duplicate(17, "a"), "/"),
+
+    lists:foreach(
+        fun({Files, Reason}) ->
+            {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, Files, Unlimited),
+            {ok, Docs} = hex_tarball:create_docs(Files, Unlimited),
+            Error = {error, {tarball, Reason}},
+            Error = hex_tarball:unpack(Tarball, memory),
+            Error = hex_tarball:unpack(Tarball, Output),
+            Error = hex_tarball:unpack_docs(Docs, memory),
+            Error = hex_tarball:check_docs(Docs),
+            ok = hex_tarball:check_docs(Docs, Unlimited),
+            Error = hex_tarball:unpack_docs(Docs, Output),
+            %% The contents aren't read without an output
+            {ok, _} = hex_tarball:unpack(Tarball, none),
+            {ok, _} = hex_tarball:unpack(Tarball, memory, Unlimited),
+            {ok, _} = hex_tarball:unpack_docs(Docs, memory, Unlimited)
+        end,
+        [
+            {numbered_files(10001), {too_many_files, 10000}},
+            {[{LongPath, <<>>}], {path_too_long, LongPath, 255}},
+            {[{DeepPath, <<>>}], {path_too_deep, DeepPath, 16}}
+        ]
+    ),
+    ok.
+
+unsupported_file_types_to_unpack_test(_Config) ->
+    Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
+    {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, []),
+    OuterFiles = outer_files(Tarball),
+    Unpack = fun(Typeflag) ->
+        Tar = <<(tar_entry("special", Typeflag, <<>>))/binary, (tar_end())/binary>>,
+        Package = outer_tarball(with_contents(OuterFiles, zlib:gzip(Tar))),
+        {hex_tarball:unpack(Package, memory), hex_tarball:unpack_docs(zlib:gzip(Tar), memory)}
+    end,
+
+    lists:foreach(
+        fun({Typeflag, Type}) ->
+            Error = {error, {tarball, {unsupported_file_type, "special", Type}}},
+            {Error, Error} = Unpack(Typeflag)
+        end,
+        [
+            {$1, link},
+            {$3, char},
+            {$4, block},
+            {$6, fifo},
+            {$7, contiguous},
+            {$g, global_header}
+        ]
+    ),
+
+    {{ok, _}, {error, {tarball, {unsupported_file_type, "special", symlink}}}} = Unpack($2),
+    "unsupported file type in tarball: 链接 (symlink)" = lists:flatten(
+        hex_tarball:format_error({tarball, {unsupported_file_type, "链接", symlink}})
+    ),
+    {{ok, _}, {ok, _}} = Unpack($5),
+    ok.
+
+docs_read_only_duplicate_test(_Config) ->
+    Docs = fun(Entries) -> zlib:gzip(iolist_to_binary([Entries, tar_end()])) end,
+    ReadOnly = tar_entry("./index.html", $0, <<"a">>, 8#444),
+    Writable = tar_entry("index.html", $0, <<"b">>, 8#644),
+
+    {error, {tarball, {read_only_duplicate, "index.html"}}} =
+        hex_tarball:unpack_docs(Docs([ReadOnly, Writable]), memory),
+    {ok, _} = hex_tarball:unpack_docs(Docs([Writable, Writable]), memory),
+    {ok, _} = hex_tarball:unpack_docs(Docs([Writable, ReadOnly]), memory),
+
+    "duplicate of a read-only file in tarball: index.html" = lists:flatten(
+        hex_tarball:format_error({tarball, {read_only_duplicate, "index.html"}})
+    ),
+    ok.
+
 too_big_metadata_to_create_test(_Config) ->
     BigValue = binary:copy(<<"x">>, 1024 * 1024),
     Metadata = #{
@@ -1894,21 +2092,20 @@ sparse_hole_test(Config) ->
 sparse_unpack_test(Config) ->
     BaseDir = ?config(priv_dir, Config),
     SparseTar = sparse_tar(0),
-    Size = 1 bsl 20,
 
-    {error, {tarball, {missing_files, ["VERSION"]}}} =
+    {error, {tarball, {unsupported_file_type, "file", sparse}}} =
         with_timeout(fun() -> hex_tarball:unpack(SparseTar, filename:join(BaseDir, "outer")) end),
 
     Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
     {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, []),
     SparseTarball = outer_tarball(with_contents(outer_files(Tarball), zlib:gzip(SparseTar))),
     ContentsDir = filename:join(BaseDir, "contents"),
-    {ok, _} = with_timeout(fun() -> hex_tarball:unpack(SparseTarball, ContentsDir) end),
-    {ok, <<"data", 0:((Size - 4) * 8)>>} = file:read_file(filename:join(ContentsDir, "file")),
+    {error, {tarball, {unsupported_file_type, "file", sparse}}} =
+        with_timeout(fun() -> hex_tarball:unpack(SparseTarball, ContentsDir) end),
 
     DocsDir = filename:join(BaseDir, "docs"),
-    ok = with_timeout(fun() -> hex_tarball:unpack_docs(zlib:gzip(SparseTar), DocsDir) end),
-    {ok, <<"data", 0:((Size - 4) * 8)>>} = file:read_file(filename:join(DocsDir, "file")),
+    {error, {tarball, {unsupported_file_type, "file", sparse}}} =
+        with_timeout(fun() -> hex_tarball:unpack_docs(zlib:gzip(SparseTar), DocsDir) end),
 
     ok.
 
@@ -2269,6 +2466,41 @@ with_timeout(Fun) ->
         exit(Pid, kill),
         error(timeout)
     end.
+
+%% The header block and the padded data of one tar entry
+tar_entry(Name, Typeflag, Data) ->
+    tar_entry(Name, Typeflag, Data, 8#644).
+
+tar_entry(Name, Typeflag, Data, Mode) ->
+    Pad = fun(Field, Size) ->
+        Binary = iolist_to_binary(Field),
+        <<Binary/binary, 0:((Size - byte_size(Binary)) * 8)>>
+    end,
+    Blank = iolist_to_binary([
+        Pad(Name, 100),
+        Pad(io_lib:format("~7.8.0B", [Mode]), 8),
+        Pad("0000000", 8),
+        Pad("0000000", 8),
+        Pad(io_lib:format("~11.8.0B", [byte_size(Data)]), 12),
+        Pad("00000000000", 12),
+        "        ",
+        Typeflag,
+        Pad("", 100),
+        "ustar",
+        0,
+        "00",
+        Pad("", 247)
+    ]),
+    <<Before:148/binary, _:8/binary, After/binary>> = Blank,
+    Checksum = Pad(io_lib:format("~6.8.0B", [lists:sum(binary_to_list(Blank))]), 7),
+    Padding = (512 - byte_size(Data) rem 512) rem 512,
+    <<Before/binary, Checksum/binary, " ", After/binary, Data/binary, 0:(Padding * 8)>>.
+
+tar_end() ->
+    <<0:(1024 * 8)>>.
+
+numbered_files(Count) ->
+    [{"file" ++ integer_to_list(N), <<>>} || N <- lists:seq(1, Count)].
 
 tar_octal(Field) ->
     list_to_integer(string:trim(binary_to_list(tar_string(Field))), 8).

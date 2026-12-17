@@ -17,6 +17,8 @@
 %% 11. Compressed binary input is inflated in reset mode instead of cut mode,
 %%     so it reads concatenated gzip members like file input opened with
 %%     compressed does
+%% 12. foldl/4 folds a fun over the entries without reading their data, and
+%%     stops at the first error the fun returns
 %%
 %% OTP commit: d199a49a01a2079afb6f2c5c9ae047cd4555e68d (OTP-29.1.2)
 %%
@@ -57,6 +59,7 @@
          create/2, create/3,
          extract/1, extract/2,
          table/1, table/2, t/1, tt/1,
+         foldl/4,
          open/2, close/1,
          add/3, add/4,
          format_error/1]).
@@ -394,6 +397,39 @@ table1_attrs(#tar_header{typeflag=Typeflag,mode=Mode}=Header, true) ->
     {Name, Type, Size, Mtime, Mode, Uid, Gid};
 table1_attrs(#tar_header{name=Name}, _Verbose) ->
     Name.
+
+%% Calls Fun(Entry, Acc) for each entry of the tar file Name, where Entry is
+%% {Name, Type, Size, Mode}. Fun returns {ok, Acc} or {error, Reason}.
+%% Options accepted: compressed, max_size.
+
+-spec foldl(Open :: open_type(), Fun, Acc, [compressed | {max_size, pos_integer() | infinity}]) ->
+                   {ok, Acc} | {error, term()}
+              when Fun :: fun(({name_in_archive(), atom(), non_neg_integer(), non_neg_integer()}, Acc) ->
+                                     {ok, Acc} | {error, term()}).
+foldl(Name, Fun, Acc, Opts) when is_function(Fun, 2), is_list(Opts) ->
+    case maybe_inflate_with_limit(Name, extract_opts(Opts)) of
+        {error, _} = Err ->
+            Err;
+        {ok, Handle, Opts2} ->
+            foldl_read(Handle, fun foldl1/4, {Fun, Acc}, Opts2)
+    end.
+
+foldl1(eof, Reader, _, {_Fun, Acc}) ->
+    {ok, {ok, Acc}, Reader};
+foldl1(#tar_header{name=Name,typeflag=Typeflag,size=Size,mode=Mode}, Reader, _, {Fun, Acc}) ->
+    case Fun({Name, entry_type(Typeflag), Size, Mode}, Acc) of
+        {ok, Acc2} ->
+            {ok, {Fun, Acc2}, skip_file(Reader)};
+        {error, _} = Err ->
+            throw(Err)
+    end.
+
+entry_type(?TYPE_REGULAR) -> regular;
+entry_type(?TYPE_REGULAR_A) -> regular;
+entry_type(?TYPE_GNU_SPARSE) -> sparse;
+entry_type(?TYPE_CONT) -> contiguous;
+entry_type(?TYPE_X_GLOBAL_HEADER) -> global_header;
+entry_type(Typeflag) -> typeflag(Typeflag).
 
 typeflag(?TYPE_REGULAR) -> regular;
 typeflag(?TYPE_REGULAR_A) -> regular;
