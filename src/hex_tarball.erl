@@ -377,8 +377,8 @@ check_docs(Input, Config) ->
     case check_docs_input_size(Input, Config) of
         true ->
             MaxSize = maps:get(docs_tarball_max_uncompressed_size, Config),
-            Limits = (entry_limits(Config))#{
-                types => [regular, directory], max_size => MaxSize, read_only_duplicates => true
+            Limits = (unpack_limits([regular, directory], Config))#{
+                max_size => MaxSize, read_only_duplicates => true
             },
             case check_entries(tar_source(Input), [compressed, {max_size, MaxSize}], Limits) of
                 ok ->
@@ -505,6 +505,17 @@ entry_limits(Config) ->
         max_size => infinity,
         root_only => false,
         read_only_duplicates => false
+    }.
+
+%% @private
+unpack_limits(Types, #{tarball_unpack_mode := strict} = Config) ->
+    (entry_limits(Config))#{types => Types};
+unpack_limits(Types, #{tarball_unpack_mode := compatible} = Config) ->
+    (entry_limits(Config))#{
+        types => [sparse | Types],
+        max_files => infinity,
+        max_path_length => infinity,
+        max_path_depth => infinity
     }.
 
 %% @private
@@ -805,7 +816,7 @@ unpack_contents(Contents, Output, MaxSize, Config) ->
             {path, ContentsPath} -> ContentsPath;
             ContentsBinary -> {binary, ContentsBinary}
         end,
-    Limits = (entry_limits(Config))#{types => [regular, directory, symlink], max_size => MaxSize},
+    Limits = (unpack_limits([regular, directory, symlink], Config))#{max_size => MaxSize},
     Result =
         case check_entries(Source, [compressed, {max_size, MaxSize}], Limits) of
             ok -> hex_erl_tar:extract(Source, [{max_size, MaxSize} | Opts]);

@@ -1927,6 +1927,7 @@ entry_limits_to_unpack_test(Config) ->
         tarball_max_path_length => infinity,
         tarball_max_path_depth => infinity
     },
+    Compatible = (hex_core:default_config())#{tarball_unpack_mode => compatible},
     LongPath = lists:duplicate(256, $a),
     DeepPath = string:join(lists:duplicate(17, "a"), "/"),
 
@@ -1944,7 +1945,13 @@ entry_limits_to_unpack_test(Config) ->
             %% The contents aren't read without an output
             {ok, _} = hex_tarball:unpack(Tarball, none),
             {ok, _} = hex_tarball:unpack(Tarball, memory, Unlimited),
-            {ok, _} = hex_tarball:unpack_docs(Docs, memory, Unlimited)
+            {ok, _} = hex_tarball:unpack_docs(Docs, memory, Unlimited),
+            {ok, #{contents := Contents}} = hex_tarball:unpack(Tarball, memory, Compatible),
+            {ok, Contents} = hex_tarball:unpack_docs(Docs, memory, Compatible),
+            ?assertEqual(length(Files), length(Contents)),
+            ok = hex_tarball:check_docs(Docs, Compatible),
+            Error = hex_tarball:create(Metadata, Files, Compatible),
+            Error = hex_tarball:create_docs(Files, Compatible)
         end,
         [
             {numbered_files(10001), {too_many_files, 10000}},
@@ -1955,13 +1962,19 @@ entry_limits_to_unpack_test(Config) ->
     ok.
 
 unsupported_file_types_to_unpack_test(_Config) ->
+    Compatible = (hex_core:default_config())#{tarball_unpack_mode => compatible},
     Metadata = #{<<"name">> => <<"foo">>, <<"version">> => <<"1.0.0">>},
     {ok, #{tarball := Tarball}} = hex_tarball:create(Metadata, []),
     OuterFiles = outer_files(Tarball),
     Unpack = fun(Typeflag) ->
         Tar = <<(tar_entry("special", Typeflag, <<>>))/binary, (tar_end())/binary>>,
         Package = outer_tarball(with_contents(OuterFiles, zlib:gzip(Tar))),
-        {hex_tarball:unpack(Package, memory), hex_tarball:unpack_docs(zlib:gzip(Tar), memory)}
+        Docs = zlib:gzip(Tar),
+        Result = {hex_tarball:unpack(Package, memory), hex_tarball:unpack_docs(Docs, memory)},
+        Result = {
+            hex_tarball:unpack(Package, memory, Compatible),
+            hex_tarball:unpack_docs(Docs, memory, Compatible)
+        }
     end,
 
     lists:foreach(
@@ -2106,6 +2119,17 @@ sparse_unpack_test(Config) ->
     DocsDir = filename:join(BaseDir, "docs"),
     {error, {tarball, {unsupported_file_type, "file", sparse}}} =
         with_timeout(fun() -> hex_tarball:unpack_docs(zlib:gzip(SparseTar), DocsDir) end),
+
+    Compatible = (hex_core:default_config())#{tarball_unpack_mode => compatible},
+    Size = 1 bsl 20,
+    {error, {tarball, {unsupported_file_type, "file", sparse}}} =
+        with_timeout(fun() -> hex_tarball:unpack(SparseTar, memory, Compatible) end),
+    {ok, _} = with_timeout(fun() -> hex_tarball:unpack(SparseTarball, ContentsDir, Compatible) end),
+    {ok, <<"data", 0:((Size - 4) * 8)>>} = file:read_file(filename:join(ContentsDir, "file")),
+    ok = with_timeout(fun() ->
+        hex_tarball:unpack_docs(zlib:gzip(SparseTar), DocsDir, Compatible)
+    end),
+    {ok, <<"data", 0:((Size - 4) * 8)>>} = file:read_file(filename:join(DocsDir, "file")),
 
     ok.
 

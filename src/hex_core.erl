@@ -107,6 +107,12 @@
 %% * `tarball_max_path_depth' - Maximum number of segments of a path in a package or docs
 %%   tarball, defaults to `16'. Set to `infinity' to not enforce the limit.
 %%
+%% * `tarball_unpack_mode' - `strict' or `compatible', defaults to `strict'. With `compatible'
+%%   package contents and docs are unpacked without `tarball_max_files',
+%%   `tarball_max_path_length' and `tarball_max_path_depth', and can hold sparse files. Use it
+%%   for tarballs that were published before these limits, not to check an upload. Creating a
+%%   tarball is always strict.
+%%
 %% * `tarball_files_root' - Root directory for source files when creating tarballs.
 %%   Filesystem source paths must resolve inside this root after following symlinks.
 %%   Relative source paths are resolved from this root and absolute source paths must be
@@ -191,6 +197,7 @@
     tarball_max_files => pos_integer() | infinity,
     tarball_max_path_length => pos_integer() | infinity,
     tarball_max_path_depth => pos_integer() | infinity,
+    tarball_unpack_mode => strict | compatible,
     docs_tarball_max_size => pos_integer() | infinity,
     docs_tarball_max_uncompressed_size => pos_integer() | infinity,
     registry_max_uncompressed_size => pos_integer() | infinity,
@@ -233,6 +240,7 @@ default_config() ->
         tarball_max_files => 10000,
         tarball_max_path_length => 255,
         tarball_max_path_depth => 16,
+        tarball_unpack_mode => strict,
         docs_tarball_max_size => 16 * 1024 * 1024,
         docs_tarball_max_uncompressed_size => 128 * 1024 * 1024,
         registry_max_uncompressed_size => 16 * 1024 * 1024,
