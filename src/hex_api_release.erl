@@ -6,6 +6,7 @@
     get/3,
     publish/2,
     publish/3,
+    publish_docs/4,
     retire/4,
     unretire/3
 ]).
@@ -122,16 +123,20 @@ publish(Config, Tarball, Params) when
                 hex_api:build_repository_path(Config, ["packages", PackageName, "releases"])
             ),
             PathWithQuery = <<Path/binary, "?", QueryString/binary>>,
-            TarballContentType = "application/octet-stream",
-            Config2 = put_header(
-                <<"content-length">>, integer_to_binary(byte_size(Tarball)), Config
-            ),
-            Config3 = maybe_put_expect_header(Config2),
-            Body = {TarballContentType, Tarball},
-            hex_api:post(Config3, PathWithQuery, Body);
+            post_tarball(Config, PathWithQuery, Tarball);
         {error, Reason} ->
             {error, {tarball, Reason}}
     end.
+
+%% @doc
+%% Publishes the gzipped documentation tarball for a package release.
+%% Use `hex_tarball:create_docs/1' to create the tarball.
+-spec publish_docs(hex_core:config(), binary(), binary(), binary()) -> hex_api:response().
+publish_docs(Config, Name, Version, Tarball) when
+    is_map(Config) andalso is_binary(Name) andalso is_binary(Version) andalso is_binary(Tarball)
+->
+    Path = hex_api:build_repository_path(Config, ["packages", Name, "releases", Version, "docs"]),
+    post_tarball(Config, Path, Tarball).
 
 %% @doc
 %% Deletes a package release.
@@ -183,6 +188,11 @@ unretire(Config, Name, Version) when is_map(Config) and is_binary(Name) and is_b
 %%====================================================================
 %% Internal functions
 %%====================================================================
+
+%% @private
+post_tarball(Config, Path, Tarball) ->
+    Config2 = put_header(<<"content-length">>, integer_to_binary(byte_size(Tarball)), Config),
+    hex_api:post(maybe_put_expect_header(Config2), Path, {"application/octet-stream", Tarball}).
 
 %% @private
 put_header(Name, Value, Config) ->

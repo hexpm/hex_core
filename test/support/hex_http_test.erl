@@ -12,10 +12,11 @@
 %%====================================================================
 
 %% A test can give responses of its own in the adapter config, as a map from
-%% URI to a fun that takes the request headers.
+%% URI to a fun taking the headers (GET) or the headers and body (POST).
 request(Method, URI, Headers, Body, Options) when is_binary(URI) and is_map(Headers) ->
     case maps:find(URI, maps:get(fixtures, Options, #{})) of
         {ok, Fixture} when Method =:= get -> Fixture(Headers);
+        {ok, Fixture} when Method =:= post -> Fixture(Headers, Body);
         _ -> fixture(Method, URI, Headers, Body)
     end.
 
