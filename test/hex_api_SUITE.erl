@@ -25,6 +25,9 @@ all() ->
         release_test,
         replace_test,
         publish_owner_test,
+        publish_docs_test,
+        publish_private_docs_test,
+        publish_docs_error_test,
         user_test,
         owner_test,
         keys_test,
@@ -115,6 +118,67 @@ publish_owner_test(_Config) ->
         {owner, <<"acme">>}
     ]),
     #{<<"version">> := <<"1.0.0">>} = Release,
+    ok.
+
+publish_docs_test(_Config) ->
+    {ok, Tarball} = hex_tarball:create_docs([{"index.html", <<"example">>}]),
+    Length = integer_to_binary(byte_size(Tarball)),
+    URI = <<"https://api.test/packages/ecto/releases/1.0.0/docs">>,
+    Location = <<"https://docs.test/ecto/1.0.0">>,
+    Fixture = fun(Headers, {ContentType, Body}) ->
+        ?assertEqual("application/octet-stream", ContentType),
+        ?assertEqual(Tarball, Body),
+        ?assertMatch(
+            #{
+                <<"content-length">> := Length,
+                <<"expect">> := <<"100-continue">>,
+                <<"authorization">> := <<"dummy">>,
+                <<"x-test">> := <<"preserved">>
+            },
+            Headers
+        ),
+        {ok, {201, #{<<"location">> => Location}, <<>>}}
+    end,
+    Config = (?CONFIG)#{
+        http_headers => #{<<"x-test">> => <<"preserved">>},
+        http_adapter => {hex_http_test, #{fixtures => #{URI => Fixture}}}
+    },
+    {ok, {201, #{<<"location">> := Location}, nil}} =
+        hex_api_release:publish_docs(Config, <<"ecto">>, <<"1.0.0">>, Tarball),
+    ok.
+
+publish_private_docs_test(_Config) ->
+    {ok, Tarball} = hex_tarball:create_docs([{"index.html", <<"example">>}]),
+    URI = <<"https://api.test/repos/my%20org/packages/ecto/releases/1.0.0%2Bbuild/docs">>,
+    Location = <<"https://api.test/staged_releases/1">>,
+    Response = #{<<"status">> => <<"staged">>},
+    RespHeaders = #{
+        <<"content-type">> => <<"application/vnd.hex+erlang">>, <<"location">> => Location
+    },
+    Fixture = fun(Headers, _) ->
+        ?assertNot(maps:is_key(<<"expect">>, Headers)),
+        {ok, {201, RespHeaders, term_to_binary(Response)}}
+    end,
+    Config = (?CONFIG)#{
+        api_repository => <<"my org">>,
+        send_100_continue => false,
+        http_adapter => {hex_http_test, #{fixtures => #{URI => Fixture}}}
+    },
+    {ok, {201, #{<<"location">> := Location}, Response}} =
+        hex_api_release:publish_docs(Config, <<"ecto">>, <<"1.0.0+build">>, Tarball),
+    ok.
+
+publish_docs_error_test(_Config) ->
+    URI = <<"https://api.test/packages/ecto/releases/2.0.0/docs">>,
+    Message = #{<<"message">> => <<"Release not found">>},
+    Fixture = fun(_, _) ->
+        {ok,
+            {404, #{<<"content-type">> => <<"application/vnd.hex+erlang">>},
+                term_to_binary(Message)}}
+    end,
+    Config = (?CONFIG)#{http_adapter => {hex_http_test, #{fixtures => #{URI => Fixture}}}},
+    {ok, {404, _, Message}} =
+        hex_api_release:publish_docs(Config, <<"ecto">>, <<"2.0.0">>, <<"docs">>),
     ok.
 
 user_test(_Config) ->
